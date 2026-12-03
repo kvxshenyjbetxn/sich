@@ -1,40 +1,7 @@
 # Releasing Sich
 
-Releases are published to GitHub Releases of `kvxshenyjbetxn/sich`. The normal way is the cloud
-release (GitHub Actions builds Windows and macOS). `scripts/release.ps1` (Windows) and `scripts/release-macos.sh` (Mac) are the local alternative.
-
-## Cloud release (one command)
-
-Prerequisites: `gh auth login`, everything you want released is pushed to `origin/master`
-(the workflow builds `origin/master`, not your local checkout).
-
-```powershell
-pwsh scripts/release-cloud.ps1 -DryRun                      # builds both platforms, uploads artifacts, publishes nothing
-pwsh scripts/release-cloud.ps1 -Bump patch -Notes "What changed"
-pwsh scripts/release-cloud.ps1 -Version 0.2.0
-```
-
-```bash
-scripts/release-cloud.sh --dry-run
-scripts/release-cloud.sh --bump minor --notes "What changed"
-```
-
-Do a dry run first. In a dry run the build jobs run fully and upload artifacts (download them with
-`gh run download <run-id>` to test the macOS zip); nothing is committed, tagged or published.
-
-Workflow `.github/workflows/release.yml` (`workflow_dispatch`, inputs `bump`, `version`, `notes`,
-`dry_run`; toolchain pinned in `RUST_TOOLCHAIN`):
-
-- `prepare`: reads the current version, computes the new one (same rules as `release.ps1`: greater
-  than current, tag `v<ver>` free on origin) and records the `master` commit SHA.
-- `windows`: applies the version (`scripts/set-version.ps1`), `cargo check`, `cargo test`,
-  `cargo build --release` with `SICH_RELEASE=1`, `scripts/package-windows.ps1`.
-- `macos` (macos-latest, arm64): applies the version, `cargo test`, imports the signing certificate,
-  `scripts/bundle-macos.sh --zip` with `SICH_RELEASE=1`.
-- `publish` (skipped on dry run): fails if `master` moved since `prepare`; commits `release v<ver>`
-  (`Cargo.toml` + `Cargo.lock`) as `github-actions[bot]`, tags, pushes master and the tag, creates the
-  release with the four assets. If branch protection blocks the bot push to `master`, allow it
-  for `github-actions[bot]` or use the local fallback.
+Releases are published to GitHub Releases of `kvxshenyjbetxn/sich`, built locally:
+`scripts/release.ps1` on the Windows PC and `scripts/release-macos.sh` on the Mac (see below).
 
 ## One-time macOS signing setup
 
@@ -42,27 +9,21 @@ Ad-hoc signing gives every build a new identity, so macOS asks for permissions a
 update. A stable self-signed identity avoids that. On your Mac:
 
 ```bash
-scripts/macos-signing-cert.sh --set-secrets --import-local
+scripts/macos-signing-cert.sh --import-local
 ```
 
 It creates the "Sich Self-Signed" certificate (code signing, 10 years), writes the `.p12` and its
-password into `~/.sich-signing/` (chmod 700; `--dir` changes it), sets the repository secrets
-`MACOS_CERT_P12` (base64), `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY` via `gh`, and imports the
-identity into the login keychain so local `SICH_SIGN_IDENTITY="Sich Self-Signed" scripts/bundle-macos.sh`
-builds use the same one. Without `--set-secrets` it prints what to set by hand. **Back up
-`~/.sich-signing/`**: if it is lost, a new identity means macOS asks for permissions again.
-
-In CI the workflow creates a temporary keychain, imports the p12, tries to mark the certificate as
-trusted for code signing (best effort) and signs using the certificate hash (codesign accepts an
-untrusted self-signed identity that way). The keychain is deleted at the end. A real release fails
-without the secrets; a dry run falls back to ad-hoc signing with a warning. There is no hardened
-runtime and no notarization, so Gatekeeper still warns on downloaded copies.
+password into `~/.sich-signing/` (chmod 700; `--dir` changes it) and imports the identity into the
+login keychain so `scripts/release-macos.sh` and `SICH_SIGN_IDENTITY="Sich Self-Signed" scripts/bundle-macos.sh`
+sign with it. **Back up `~/.sich-signing/`**: if it is lost, a new identity means macOS asks for
+permissions again. The self-signed identity shows as `CSSMERR_TP_NOT_TRUSTED` in
+`security find-identity`; codesign still signs with it. There is no hardened runtime and no
+notarization, so Gatekeeper still warns on downloaded copies.
 
 ## Local release on two machines (any order)
 
-Use this instead of the cloud workflow when you build on your own Windows PC and Mac. The two scripts
-can run one after another in either order for the same version: the first creates the release, the
-second only attaches its platform's assets (`gh release upload`).
+The two scripts can run one after another in either order for the same version: the first creates
+the release, the second only attaches its platform's assets (`gh release upload`).
 
 - Windows: `scripts/release.ps1` (assets `sich-<ver>-windows-x64.zip` + `.sha256`).
 - Mac (arm64, "Sich Self-Signed" identity in the keychain, see the signing setup above):
@@ -116,8 +77,6 @@ the GitHub calls it would make are printed, nothing is committed, tagged, pushed
 (`Cargo.toml`/`Cargo.lock` are restored in create mode). At the end the script prints mode, version,
 asset path, sha256, release URL and which platforms the release has or still lacks.
 
-The cloud workflow above remains the one-command option that builds both platforms at once.
-
 Pure logic is in `scripts/release-lib.ps1` / `scripts/release-lib.sh`; tests:
 `pwsh scripts/release.tests.ps1` and `bash scripts/release-lib.tests.sh`.
 
@@ -155,8 +114,7 @@ Helper functions live in `scripts/release-lib.ps1`; test them (and `package-wind
 ## Updater gating
 
 Only builds made with `SICH_RELEASE=1` (the app reads `option_env!("SICH_RELEASE")`) check for
-updates. Normal dev builds never do. Never set `SICH_RELEASE` outside the release script or the
-release workflow.
+updates. Normal dev builds never do. Never set `SICH_RELEASE` outside the release scripts.
 
 ## macOS bundle (local)
 
@@ -168,5 +126,5 @@ Builds release and assembles `target/release/bundle/Sich.app` (icon via `icongen
 `iconutil`, bundle id from `SICH_BUNDLE_ID`, default `dev.sich.app`), signs it
 (`SICH_SIGN_IDENTITY`, default `-` = ad-hoc; optional `SICH_KEYCHAIN`) and runs
 `codesign --verify --deep --strict`. `--zip` also writes `sich-<version>-macos-<arm64|x64>.zip`
-(host arch) and its `.sha256`. `SICH_RELEASE` is passed through to cargo untouched (CI sets it to 1;
+(host arch) and its `.sha256`. `SICH_RELEASE` is passed through to cargo untouched (the release scripts set it to 1;
 leave it unset for local dev bundles). The script neither installs nor launches the app.

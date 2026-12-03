@@ -3,7 +3,7 @@
 # Usage: scripts/bundle-macos.sh [--zip]
 # Env: SICH_TOOLCHAIN (e.g. +1.100.0), SICH_BUNDLE_ID (default dev.sich.app),
 #      SICH_SIGN_IDENTITY (codesign identity, default "-" = ad-hoc), SICH_KEYCHAIN (optional keychain),
-#      SICH_RELEASE (passed through to cargo untouched; CI sets it to 1 so the updater is enabled).
+#      SICH_RELEASE (passed through to cargo untouched; release scripts set it to 1 so the updater is enabled).
 set -euo pipefail
 
 ZIP=0

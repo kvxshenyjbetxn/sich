@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
   Packs target/release Windows binaries into dist/sich-<ver>-windows-x64.zip (+ .sha256).
-  Used by release.ps1 and the release workflow. Prints the zip and sha256 paths (zip first).
+  Used by release.ps1. Prints the zip and sha256 paths (zip first).
 #>
 [CmdletBinding()]
 param(
