@@ -43,6 +43,35 @@ $own = @(Get-ReleaseNotesArgs 'Fix things')
 Assert-Equal $own.Count 2 'notes are two arguments'
 Assert-Equal ($own -join '|') '--notes|Fix things' 'notes flag and text'
 
+# Get-ReleaseMode decision table
+function Mode([hashtable]$a) { $r = Get-ReleaseMode @a; return $r.Mode }
+Assert-Equal (Mode @{ Version = '0.2.0' }) 'create' 'mode: explicit version, no tag'
+Assert-Equal (Mode @{ Version = '0.2.0'; Bump = $true }) 'create' 'mode: bump, no tag'
+Assert-Equal (Mode @{ Version = '0.2.0'; Bump = $true; TagExists = $true }) 'error' 'mode: bump but tag exists'
+Assert-Equal (Mode @{ Version = '0.1.53'; Bump = $true; TagExists = $true; HeadIsTag = $true; ReleaseExists = $true }) 'error' 'mode: bump never attaches'
+Assert-Equal (Mode @{ Version = '0.1.53'; VersionImplicit = $true }) 'error' 'mode: implicit version without tag'
+$ok = @{ Version = '0.1.53'; TagExists = $true; HeadIsTag = $true; CargoMatches = $true; ReleaseExists = $true }
+Assert-Equal (Mode $ok) 'attach' 'mode: attach'
+Assert-Equal (Mode ($ok + @{ VersionImplicit = $true })) 'attach' 'mode: implicit attach'
+$bad = $ok.Clone(); $bad.HeadIsTag = $false
+$r = Get-ReleaseMode @bad
+Assert-Equal $r.Mode 'error' 'mode: HEAD is not the tag'
+if ($r.Message -notmatch 'git pull') { throw 'FAIL mode: head message lacks git pull hint' }
+$bad = $ok.Clone(); $bad.CargoMatches = $false
+Assert-Equal (Mode $bad) 'error' 'mode: cargo version mismatch'
+$bad = $ok.Clone(); $bad.ReleaseExists = $false
+Assert-Equal (Mode $bad) 'error' 'mode: tag without release'
+$bad = $ok.Clone(); $bad.AssetExists = $true
+Assert-Equal (Mode $bad) 'error' 'mode: asset exists without force'
+$bad.Force = $true
+Assert-Equal (Mode $bad) 'attach' 'mode: asset exists with force'
+
+$names = @('sich-1.0.0-windows-x64.zip', 'sich-1.0.0-windows-x64.zip.sha256')
+Assert-Equal ((Get-MissingPlatforms $names '1.0.0') -join ',') 'macos-arm64' 'missing: macos'
+Assert-Equal ((Get-MissingPlatforms @('sich-1.0.0-macos-arm64.zip') '1.0.0') -join ',') 'windows-x64' 'missing: windows'
+Assert-Equal @(Get-MissingPlatforms @('sich-1.0.0-macos-arm64.zip', 'sich-1.0.0-windows-x64.zip') '1.0.0').Count 0 'missing: none'
+Assert-Equal @(Get-MissingPlatforms @('sich-0.9.0-macos-arm64.zip') '1.0.0').Count 2 'missing: other version'
+
 # package-windows.ps1 with fake build outputs in temp dirs
 $tmp = Join-Path ([System.IO.Path]::GetTempPath()) "sich-pkg-test-$([guid]::NewGuid().ToString('N'))"
 try {

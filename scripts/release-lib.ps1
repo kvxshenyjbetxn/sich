@@ -64,3 +64,63 @@ function Get-ReleaseNotesArgs([string]$Notes) {
 function Format-Sha256Line([string]$Hash, [string]$FileName) {
     return "$($Hash.ToLowerInvariant())  $FileName"
 }
+
+# Decides what a local release run does. Inputs are plain facts gathered by the caller:
+#   TagExists      tag v<Version> exists on origin
+#   HeadIsTag      local HEAD is the commit of v<Version> (only meaningful when TagExists)
+#   CargoMatches   Cargo.toml version == Version (only meaningful when TagExists)
+#   ReleaseExists  the GitHub release for the tag exists
+#   AssetExists    this platform's zip is already attached to that release
+#   VersionImplicit no -Version/-Bump was given: Version is the current Cargo.toml version
+# Returns an object with Mode = 'create' | 'attach' | 'error' and Message (error text).
+function Get-ReleaseMode(
+    [string]$Version,
+    [switch]$Bump,
+    [switch]$VersionImplicit,
+    [bool]$TagExists = $false,
+    [bool]$HeadIsTag = $false,
+    [bool]$CargoMatches = $true,
+    [bool]$ReleaseExists = $false,
+    [bool]$AssetExists = $false,
+    [switch]$Force
+) {
+    $tag = "v$Version"
+    $r = { param($m, $msg) [pscustomobject]@{ Mode = $m; Message = $msg } }
+    if ($Bump) {
+        if ($TagExists) { return (& $r 'error' "Tag $tag already exists on origin") }
+        return (& $r 'create' '')
+    }
+    if (-not $TagExists) {
+        if ($VersionImplicit) {
+            return (& $r 'error' "Tag $tag does not exist on origin; nothing to attach to. Use -Version x.y.z or -Bump to create a release")
+        }
+        return (& $r 'create' '')
+    }
+    if (-not $HeadIsTag) {
+        return (& $r 'error' "$tag was released from another commit; run ``git pull`` (or ``git checkout $tag``) and retry")
+    }
+    if (-not $CargoMatches) {
+        return (& $r 'error' "Cargo.toml version does not match $tag; run ``git pull`` (or ``git checkout $tag``) and retry")
+    }
+    if (-not $ReleaseExists) {
+        return (& $r 'error' "Tag $tag exists but the GitHub release does not (the first machine probably died between push and release create). Rerun the create step there or create the release manually, then retry")
+    }
+    if ($AssetExists -and -not $Force) {
+        return (& $r 'error' "This platform's asset already exists on $tag; use -Force to replace it")
+    }
+    return (& $r 'attach' '')
+}
+
+# Platforms (windows-x64, macos-arm64) whose zip is missing from a release's asset names.
+function Get-MissingPlatforms([string[]]$AssetNames, [string]$Version) {
+    $missing = @()
+    foreach ($p in 'windows-x64', 'macos-arm64') {
+        if ($AssetNames -notcontains "sich-$Version-$p.zip") { $missing += $p }
+    }
+    return $missing
+}
+
+function Get-PlatformHint([string]$Platform) {
+    if ($Platform -eq 'macos-arm64') { return 'run scripts/release-macos.sh on the Mac' }
+    return 'run scripts/release.ps1 on Windows'
+}

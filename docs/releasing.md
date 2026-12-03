@@ -1,7 +1,7 @@
 # Releasing Sich
 
 Releases are published to GitHub Releases of `kvxshenyjbetxn/sich`. The normal way is the cloud
-release (GitHub Actions builds Windows and macOS). `scripts/release.ps1` is a Windows-only local fallback.
+release (GitHub Actions builds Windows and macOS). `scripts/release.ps1` (Windows) and `scripts/release-macos.sh` (Mac) are the local alternative.
 
 ## Cloud release (one command)
 
@@ -58,7 +58,70 @@ untrusted self-signed identity that way). The keychain is deleted at the end. A 
 without the secrets; a dry run falls back to ad-hoc signing with a warning. There is no hardened
 runtime and no notarization, so Gatekeeper still warns on downloaded copies.
 
-## Local fallback (Windows only)
+## Local release on two machines (any order)
+
+Use this instead of the cloud workflow when you build on your own Windows PC and Mac. The two scripts
+can run one after another in either order for the same version: the first creates the release, the
+second only attaches its platform's assets (`gh release upload`).
+
+- Windows: `scripts/release.ps1` (assets `sich-<ver>-windows-x64.zip` + `.sha256`).
+- Mac (arm64, "Sich Self-Signed" identity in the keychain, see the signing setup above):
+  `scripts/release-macos.sh` (assets `sich-<ver>-macos-arm64.zip` + `.sha256`). Official mac assets
+  are never ad-hoc signed; set `SICH_SIGN_IDENTITY` to use another identity name.
+  `SICH_TOOLCHAIN` is honored for cargo check/test/build.
+
+Mode is decided from the arguments and whether tag `v<ver>` exists on origin:
+
+| Arguments | Tag on origin | Mode |
+|---|---|---|
+| `-Version X` / `--version X` | no | create: bump, check, test, build, package, commit `release vX`, tag, push, `gh release create` |
+| `-Version X` / `--version X` | yes | attach: build and package, `gh release upload` only (no bump, commit or tag) |
+| `-Bump` / `--bump` | no | create (new version computed from the current one) |
+| `-Bump` / `--bump` | yes | error |
+| none | yes | attach to the current `Cargo.toml` version |
+| none | no | error |
+
+`-Bump` always creates a NEW version. If the current version still lacks this platform's assets,
+run without `-Bump` (the script warns about it).
+
+```powershell
+# Windows first, then Mac
+pwsh scripts/release.ps1 -Version 0.2.0 -Notes "What changed"   # creates v0.2.0 with Windows assets
+```
+```bash
+git pull
+scripts/release-macos.sh --version 0.2.0                         # attaches the macOS assets
+
+# Mac first, then Windows
+scripts/release-macos.sh --bump patch --notes "What changed"     # creates the release with macOS assets
+git pull                                                         # on Windows
+pwsh scripts/release.ps1                                         # attaches the Windows assets
+```
+
+Attach rules (the second machine):
+
+- Clean working tree. Run `git pull` first (or `git checkout v<ver>`): the script fetches tags and
+  requires `HEAD` to be the commit of `v<ver>` and `Cargo.toml` to say `<ver>`. Otherwise it stops
+  with "v<ver> was released from <commit>; run `git pull` and retry".
+- The GitHub release `v<ver>` must exist. If the tag exists but the release does not (the first
+  machine died between push and `gh release create`), the script stops; rerun the create there or
+  create the release by hand. It never creates the release in attach mode.
+- If this platform's asset is already attached the script stops, unless `-Force` / `--force` (uploads
+  with `--clobber`).
+- If the create run loses a race (tag already pushed by the other machine) it drops its local tag and
+  release commit and says so; then `git reset --hard origin/master` and rerun to attach.
+
+`-DryRun` / `--dry-run` works in both modes: all checks, tests, build and packaging run, the mode and
+the GitHub calls it would make are printed, nothing is committed, tagged, pushed or uploaded
+(`Cargo.toml`/`Cargo.lock` are restored in create mode). At the end the script prints mode, version,
+asset path, sha256, release URL and which platforms the release has or still lacks.
+
+The cloud workflow above remains the one-command option that builds both platforms at once.
+
+Pure logic is in `scripts/release-lib.ps1` / `scripts/release-lib.sh`; tests:
+`pwsh scripts/release.tests.ps1` and `bash scripts/release-lib.tests.sh`.
+
+## Create mode details (Windows)
 
 Prerequisites: clean working tree on `master`, `gh auth login` done, Rust toolchain installed.
 
@@ -68,10 +131,7 @@ pwsh scripts/release.ps1 -Bump patch            # computes the next version, aut
 pwsh scripts/release.ps1 -Version 0.1.0 -DryRun # build + zip + sha256 only, nothing published
 ```
 
-It publishes the Windows assets only; mac users then see no update for that version. To add macOS
-by hand on a Mac: `SICH_RELEASE=1 scripts/bundle-macos.sh --zip`, then
-`gh release upload v<ver> target/release/bundle/sich-<ver>-macos-arm64.zip{,.sha256}`.
-(A release without the macOS asset just means mac users see no update.)
+(A release without the macOS asset just means mac users see no update; add it with `scripts/release-macos.sh`.)
 
 The script checks preconditions (clean tree, `master`, `gh` auth, tag `v<ver>` free locally and on
 origin, version greater than current), bumps `[workspace.package] version` in `Cargo.toml`, updates
