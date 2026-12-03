@@ -3,6 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "build_hash.rs"]
 mod build_hash;
+#[path = "src/build_paths.rs"]
+#[allow(dead_code)] // only used by the Windows-only `bundle_conpty`
+mod build_paths;
 
 fn main() {
     for path in ["src", "Cargo.toml", "../../Cargo.lock", "../../Cargo.toml"] {
@@ -47,7 +50,7 @@ fn bundle_conpty() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/conpty/x64");
     let Some(profile_dir) = std::env::var_os("OUT_DIR")
         .map(std::path::PathBuf::from)
-        .and_then(|out| out.ancestors().nth(3).map(std::path::Path::to_path_buf))
+        .and_then(|out| build_paths::profile_dir_from_out_dir(&out))
     else {
         return;
     };

@@ -7,6 +7,8 @@ mod agents_panel;
 mod app_menu;
 mod app_view;
 mod assets;
+#[cfg(test)]
+mod build_paths;
 mod claude_ctx;
 mod claude_images;
 mod cli;
