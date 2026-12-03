@@ -41,6 +41,6 @@ SICH_TOOLCHAIN=+1.100.0 scripts/bundle-macos.sh [--zip]
 
 Builds release and assembles `target/release/bundle/Sich.app` (icon via `icongen --iconset` +
 `iconutil`, bundle id from `SICH_BUNDLE_ID`, default `dev.sich.app`). `--zip` also writes
-`sich-<version>-macos-arm64.zip`. The bundle is only ad-hoc signed (`codesign --sign -`): enough to
+`sich-<version>-macos-<arm64|x64>.zip` (host arch). The bundle is only ad-hoc signed (`codesign --sign -`): enough to
 launch on Apple Silicon locally, but there is no Developer ID signing or notarization yet, so
 Gatekeeper warns on downloaded copies. The script neither installs nor launches the app.

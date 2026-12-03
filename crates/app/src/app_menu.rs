@@ -4,7 +4,9 @@
 
 #[cfg(test)]
 use crate::i18n::Tr;
-use crate::i18n::{Language, tr};
+use crate::i18n::Language;
+#[cfg(any(test, target_os = "macos"))]
+use crate::i18n::tr;
 
 /// Entries of the application menu in order: `Some((label, shortcut))`, `None` is a separator.
 /// Pure so the structure can be tested on any platform.

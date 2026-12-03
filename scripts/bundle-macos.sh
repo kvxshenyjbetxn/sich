@@ -64,7 +64,8 @@ PLIST
 codesign --force --deep --sign - "$APP"
 
 if [ "$ZIP" = 1 ]; then
-    ZIPFILE="$OUT/sich-${VERSION}-macos-arm64.zip"
+    case "$(uname -m)" in arm64) ARCH=arm64 ;; x86_64) ARCH=x64 ;; *) ARCH="$(uname -m)" ;; esac
+    ZIPFILE="$OUT/sich-${VERSION}-macos-${ARCH}.zip"
     rm -f "$ZIPFILE"
     ditto -c -k --keepParent "$APP" "$ZIPFILE"
     echo "$ZIPFILE"

@@ -202,6 +202,7 @@ pub enum Tr {
     TrayShow,
     TrayQuit,
     TrayRestart,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     MenuHide,
     QuitConfirmTitle,
     QuitConfirmText,

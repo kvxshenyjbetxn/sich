@@ -58,7 +58,7 @@ pub fn build_env(base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
 }
 
 /// The environment the terminals should start from (before `build_env`).
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(all(test, windows)), allow(dead_code))]
 pub fn base_env() -> Vec<(OsString, OsString)> {
     #[cfg(windows)]
     {
