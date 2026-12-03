@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 use crate::app_view::AppView;
 use crate::i18n::{self, Language, Tr, tr};
 use crate::{notifications, settings};
-use crate::updater::{self, Cancelled, NoWriteAccess, Progress, Release, Stage};
+use crate::updater::{self, BlockReason, Cancelled, NoWriteAccess, Progress, Release, Stage};
 
 const POLL: Duration = Duration::from_millis(100);
 
@@ -30,6 +30,7 @@ pub enum FlowState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FailReason {
     NoWriteAccess,
+    Blocked(BlockReason),
     Other(String),
 }
 
@@ -58,6 +59,9 @@ impl UpdateFlow {
 }
 
 pub fn fail_reason(err: &anyhow::Error) -> FailReason {
+    if let Some(reason) = err.downcast_ref::<BlockReason>() {
+        return FailReason::Blocked(*reason);
+    }
     if err.downcast_ref::<NoWriteAccess>().is_some() {
         FailReason::NoWriteAccess
     } else {
@@ -68,6 +72,7 @@ pub fn fail_reason(err: &anyhow::Error) -> FailReason {
 pub fn fail_text(lang: Language, reason: &FailReason) -> String {
     match reason {
         FailReason::NoWriteAccess => tr(lang, Tr::NoWriteAccess).to_string(),
+        FailReason::Blocked(reason) => crate::update_status::block_text(lang, *reason).to_string(),
         FailReason::Other(msg) => i18n::update_failed(lang, msg),
     }
 }
@@ -245,6 +250,16 @@ mod tests {
         assert_eq!(fail_reason(&err), FailReason::NoWriteAccess);
         for lang in Language::ALL {
             assert_eq!(fail_text(lang, &FailReason::NoWriteAccess), tr(lang, Tr::NoWriteAccess));
+        }
+    }
+
+    #[test]
+    fn blocked_maps_to_its_own_message() {
+        let err = anyhow::Error::new(BlockReason::MoveToApplications).context("x");
+        let reason = fail_reason(&err);
+        assert_eq!(reason, FailReason::Blocked(BlockReason::MoveToApplications));
+        for lang in Language::ALL {
+            assert_eq!(fail_text(lang, &reason), tr(lang, Tr::UpdatesMoveToApplications));
         }
     }
 

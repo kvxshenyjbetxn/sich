@@ -187,6 +187,8 @@ fn spawn_detached_gateway(base: &str, takeover: bool) -> anyhow::Result<()> {
 pub fn spawn_replacement_ui() -> anyhow::Result<()> {
     // The user-facing exe, so a freshly built one is picked up (it relocates itself).
     let exe = crate::daemon_host::launcher_exe().context("locate sich executable")?;
+    // After a macOS update the running exe may resolve into the renamed `X.app.old` bundle.
+    let exe = crate::updater::relaunch_exe(&exe);
     spawn_detached(&exe, "--takeover", None)
 }
 

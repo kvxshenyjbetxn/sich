@@ -3,6 +3,7 @@
 use gpui_kit::{App, Global};
 
 use crate::i18n::{self, Language, Tr, tr};
+use crate::updater::BlockReason;
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum CheckStatus {
@@ -13,6 +14,8 @@ pub enum CheckStatus {
     Available(String),
     Failed(String),
     Dev,
+    /// Updating in place is impossible on this install (macOS bundle problems).
+    Blocked(BlockReason),
 }
 
 impl Global for CheckStatus {}
@@ -26,6 +29,13 @@ pub fn set(status: CheckStatus, cx: &mut App) {
     cx.refresh_windows();
 }
 
+pub fn block_text(lang: Language, reason: BlockReason) -> &'static str {
+    match reason {
+        BlockReason::NotInBundle => tr(lang, Tr::UpdatesNotInBundle),
+        BlockReason::MoveToApplications => tr(lang, Tr::UpdatesMoveToApplications),
+    }
+}
+
 /// Status line text; `current` is the running version. Returns `(text, is_error)`.
 pub fn text(lang: Language, status: &CheckStatus, current: &str) -> (String, bool) {
     match status {
@@ -35,6 +45,7 @@ pub fn text(lang: Language, status: &CheckStatus, current: &str) -> (String, boo
         CheckStatus::Available(v) => (i18n::update_available(lang, v), false),
         CheckStatus::Failed(msg) => (i18n::check_failed(lang, msg), true),
         CheckStatus::Dev => (tr(lang, Tr::UpdatesDevBuild).to_string(), false),
+        CheckStatus::Blocked(reason) => (block_text(lang, *reason).to_string(), true),
     }
 }
 
@@ -52,6 +63,10 @@ mod tests {
             assert!(text(lang, &CheckStatus::UpToDate, "1.0.0").0.contains("1.0.0"));
             assert!(text(lang, &CheckStatus::Available("2.0.0".into()), "1.0.0").0.contains("2.0.0"));
             assert_eq!(text(lang, &CheckStatus::Dev, "1.0.0").0, tr(lang, Tr::UpdatesDevBuild));
+            let (msg, err) = text(lang, &CheckStatus::Blocked(BlockReason::NotInBundle), "1.0.0");
+            assert_eq!((msg.as_str(), err), (tr(lang, Tr::UpdatesNotInBundle), true));
+            let (msg, _) = text(lang, &CheckStatus::Blocked(BlockReason::MoveToApplications), "1.0.0");
+            assert_eq!(msg, tr(lang, Tr::UpdatesMoveToApplications));
         }
     }
 

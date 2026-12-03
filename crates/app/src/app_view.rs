@@ -771,6 +771,11 @@ impl AppView {
                     })
                     .unwrap_or(false);
                 if wanted {
+                    if let Some(reason) = updater::current_block() {
+                        let _ = this.update(cx, |_, cx| update_status::set(CheckStatus::Blocked(reason), cx));
+                        cx.background_executor().timer(updater::CHECK_INTERVAL).await;
+                        continue;
+                    }
                     let found = cx.background_executor().spawn(fetch_latest_now()).await;
                     if let Err(err) = &found {
                         tracing::debug!("update check failed: {err:#}");
@@ -827,6 +832,10 @@ impl AppView {
             return;
         }
         if update_status::get(cx) == CheckStatus::Checking {
+            return;
+        }
+        if let Some(reason) = updater::current_block() {
+            update_status::set(CheckStatus::Blocked(reason), cx);
             return;
         }
         update_status::set(CheckStatus::Checking, cx);

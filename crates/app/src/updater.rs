@@ -25,6 +25,9 @@ const REQUIRED_FILE: &str = if cfg!(windows) { "sich.exe" } else { "sich" };
 const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_NOTES_CHARS: usize = 4000;
 const MAX_OLD_SUFFIX: u32 = 100;
+const MAC_STAGE_PREFIX: &str = ".sich-update-";
+/// Name of the bundle inside the macOS release zip.
+const RELEASE_APP_NAME: &str = "Sich.app";
 
 /// First check delay after startup and the interval between checks.
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(10);
@@ -85,8 +88,46 @@ struct RawAsset {
     size: u64,
 }
 
+/// Platforms that have release assets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    WindowsX64,
+    MacArm64,
+    Other,
+}
+
+impl Platform {
+    /// Maps `std::env::consts::{OS, ARCH}` values to a release platform.
+    pub fn detect(os: &str, arch: &str) -> Platform {
+        match (os, arch) {
+            ("windows", "x86_64") => Platform::WindowsX64,
+            ("macos", "aarch64") => Platform::MacArm64,
+            _ => Platform::Other,
+        }
+    }
+
+    pub fn current() -> Platform {
+        Platform::detect(std::env::consts::OS, std::env::consts::ARCH)
+    }
+}
+
+/// Release zip name for `platform`; `None` when there are no builds for it.
+pub fn asset_name(version: &semver::Version, platform: Platform) -> Option<String> {
+    let suffix = match platform {
+        Platform::WindowsX64 => "windows-x64",
+        Platform::MacArm64 => "macos-arm64",
+        Platform::Other => return None,
+    };
+    Some(format!("sich-{version}-{suffix}.zip"))
+}
+
 /// Parses the GitHub "latest release" JSON; `Some` only when it is newer than `current`.
 pub fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Release>> {
+    parse_release_for(json, current, Platform::current())
+}
+
+/// A release without the zip for `platform` is "no update yet", not an error.
+pub fn parse_release_for(json: &str, current: &semver::Version, platform: Platform) -> Result<Option<Release>> {
     let raw: RawRelease = serde_json::from_str(json).context("invalid release JSON")?;
     if raw.draft || raw.prerelease {
         return Ok(None);
@@ -97,10 +138,16 @@ pub fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Rel
     if version <= *current {
         return Ok(None);
     }
-    let zip_name = format!("sich-{version}-windows-x64.zip");
+    let Some(zip_name) = asset_name(&version, platform) else {
+        tracing::debug!("no release builds for {platform:?}");
+        return Ok(None);
+    };
     let sha_name = format!("{zip_name}.sha256");
     let find = |name: &str| raw.assets.iter().find(|a| a.name == name);
-    let zip = find(&zip_name).ok_or_else(|| anyhow!("release {version} has no asset {zip_name}"))?;
+    let Some(zip) = find(&zip_name) else {
+        tracing::debug!("release {version} has no asset {zip_name}; no update yet");
+        return Ok(None);
+    };
     let sha = find(&sha_name).ok_or_else(|| anyhow!("release {version} has no asset {sha_name}"))?;
     Ok(Some(Release {
         version,
@@ -187,9 +234,99 @@ pub fn current_version() -> semver::Version {
     semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("workspace version is valid semver")
 }
 
-/// Directory holding the user-facing executables (parent of the launcher exe).
+/// Directory the update is staged in: next to the exe on Windows, the folder holding the
+/// `.app` bundle on macOS (`None` there when not running from a bundle).
 pub fn install_dir() -> Option<PathBuf> {
-    crate::daemon_host::launcher_exe()?.parent().map(Path::to_path_buf)
+    install_dir_for(&crate::daemon_host::launcher_exe()?, cfg!(target_os = "macos"))
+}
+
+pub fn install_dir_for(exe: &Path, mac: bool) -> Option<PathBuf> {
+    if mac {
+        bundle_root(exe)?.parent().map(Path::to_path_buf)
+    } else {
+        exe.parent().map(Path::to_path_buf)
+    }
+}
+
+/// `X.app/Contents/MacOS/sich` -> `X.app`.
+pub fn bundle_root(exe: &Path) -> Option<PathBuf> {
+    if !crate::daemon_host::in_app_bundle(exe) {
+        return None;
+    }
+    exe.parent()?.parent()?.parent().map(Path::to_path_buf)
+}
+
+/// Maps an exe path inside a renamed `X.app.old` bundle back to the live `X.app` bundle, so a
+/// restart after an update launches the new build (`current_exe()` may follow the rename).
+pub fn relaunch_exe(exe: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in exe.components() {
+        let name = comp.as_os_str().to_string_lossy();
+        match name.strip_suffix(".app.old") {
+            Some(base) if !base.is_empty() => out.push(format!("{base}.app")),
+            _ => out.push(comp.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Why updating in place is impossible on this install.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockReason {
+    /// macOS, not running from an `.app` bundle.
+    NotInBundle,
+    /// Gatekeeper App Translocation or a read-only / unwritable folder.
+    MoveToApplications,
+}
+
+impl std::fmt::Display for BlockReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BlockReason::NotInBundle => "not running from an app bundle",
+            BlockReason::MoveToApplications => "app is translocated or its folder is read-only",
+        })
+    }
+}
+
+impl std::error::Error for BlockReason {}
+
+pub fn is_translocated(path: &Path) -> bool {
+    path.to_string_lossy().replace('\\', "/").contains("/AppTranslocation/")
+}
+
+/// Pure decision. Windows never blocks here (`ensure_writable` reports unwritable folders).
+pub fn block_reason(exe: &Path, mac: bool, parent_writable: impl Fn(&Path) -> bool) -> Option<BlockReason> {
+    if !mac {
+        return None;
+    }
+    let Some(bundle) = bundle_root(exe) else { return Some(BlockReason::NotInBundle) };
+    if is_translocated(&bundle) {
+        return Some(BlockReason::MoveToApplications);
+    }
+    match bundle.parent() {
+        Some(parent) if parent_writable(parent) => None,
+        _ => Some(BlockReason::MoveToApplications),
+    }
+}
+
+/// True when a file can be created in `dir`.
+pub fn dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".sich-write-probe-{}", std::process::id()));
+    let ok = fs::write(&probe, b"").is_ok();
+    let _ = fs::remove_file(&probe);
+    ok
+}
+
+/// `block_reason` for the running app.
+pub fn current_block() -> Option<BlockReason> {
+    let mac = cfg!(target_os = "macos");
+    if !mac {
+        return None;
+    }
+    match crate::daemon_host::launcher_exe() {
+        Some(exe) => block_reason(&exe, mac, dir_writable),
+        None => Some(BlockReason::NotInBundle),
+    }
 }
 
 fn agent() -> ureq::Agent {
@@ -306,10 +443,171 @@ pub fn run_update(
     progress: &Progress,
     on_stage: &dyn Fn(Stage),
 ) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        return run_update_macos(release, install_dir, progress, on_stage);
+    }
     ensure_writable(install_dir)?;
     let zip = download(release, install_dir, progress, on_stage)?;
     on_stage(Stage::Installing);
     apply_update(&zip, install_dir)
+}
+
+fn run_update_macos(
+    release: &Release,
+    install_dir: &Path,
+    progress: &Progress,
+    on_stage: &dyn Fn(Stage),
+) -> Result<()> {
+    let exe = crate::daemon_host::launcher_exe().ok_or_else(|| anyhow!("cannot locate the executable"))?;
+    if let Some(reason) = block_reason(&exe, true, dir_writable) {
+        return Err(reason.into());
+    }
+    let bundle = bundle_root(&exe).ok_or(BlockReason::NotInBundle)?;
+    ensure_writable(install_dir)?;
+    let zip = download(release, install_dir, progress, on_stage)?;
+    on_stage(Stage::Installing);
+    apply_bundle(&zip, &bundle, &release.version, &SystemTools)?;
+    let _ = fs::remove_dir_all(install_dir.join(STAGE_DIR));
+    Ok(())
+}
+
+/// External macOS tools used to install a bundle (injectable for tests).
+pub trait MacTools {
+    /// Extracts the zip into `dest`, preserving permissions and signatures.
+    fn extract(&self, zip: &Path, dest: &Path) -> Result<()>;
+    /// Strict deep signature validity check.
+    fn verify(&self, app: &Path) -> Result<()>;
+    /// Raw `codesign -d -r-` output of `app`; `None` when it cannot be read.
+    fn requirements_output(&self, app: &Path) -> Option<String>;
+    /// Checks that `app` satisfies the requirement text.
+    fn verify_requirement(&self, app: &Path, requirement: &str) -> Result<()>;
+}
+
+/// Real tools: `ditto` and `codesign`.
+pub struct SystemTools;
+
+fn run_tool(cmd: &mut std::process::Command) -> Result<std::process::Output> {
+    let out = cmd.output().with_context(|| format!("run {:?}", cmd.get_program()))?;
+    if !out.status.success() {
+        bail!("{:?} failed: {}", cmd.get_program(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(out)
+}
+
+impl MacTools for SystemTools {
+    fn extract(&self, zip: &Path, dest: &Path) -> Result<()> {
+        run_tool(std::process::Command::new("/usr/bin/ditto").arg("-x").arg("-k").arg(zip).arg(dest)).map(|_| ())
+    }
+
+    fn verify(&self, app: &Path) -> Result<()> {
+        run_tool(
+            std::process::Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(app),
+        )
+        .map(|_| ())
+    }
+
+    fn requirements_output(&self, app: &Path) -> Option<String> {
+        let out = std::process::Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(app).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        // Older macOS versions print to stderr; accept both.
+        Some(format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    }
+
+    fn verify_requirement(&self, app: &Path, requirement: &str) -> Result<()> {
+        run_tool(std::process::Command::new("/usr/bin/codesign").arg("--verify").arg(format!("-R={requirement}")).arg(app))
+            .map(|_| ())
+    }
+}
+
+/// Extracts the designated requirement from `codesign -d -r-` output. `None` for ad-hoc
+/// signatures (`cdhash ...`, no identity to compare) or when there is no such line.
+pub fn parse_designated_requirement(output: &str) -> Option<String> {
+    let rest = output.lines().find_map(|l| l.trim().strip_prefix("designated =>"))?.trim();
+    if rest.is_empty() || rest.starts_with("cdhash") {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
+/// The extracted zip must hold exactly the `.app` bundle at its root.
+pub fn check_stage_listing(names: &[String], app_name: &str) -> Result<()> {
+    if !names.iter().any(|n| n == app_name) {
+        bail!("update zip does not contain {app_name}");
+    }
+    if let Some(extra) = names.iter().find(|n| *n != app_name) {
+        bail!("unexpected entry {extra:?} at the root of the update zip");
+    }
+    Ok(())
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// Replaces `bundle` with `new_app` by renames, keeping the old one as `<bundle>.old`.
+/// Rolls back when the second rename fails.
+pub fn swap_bundle(bundle: &Path, new_app: &Path) -> Result<()> {
+    let old = with_suffix(bundle, ".old");
+    if old.symlink_metadata().is_ok() {
+        fs::remove_dir_all(&old).context("remove previous backup")?;
+    }
+    fs::rename(bundle, &old).context("move current app aside")?;
+    if let Err(err) = fs::rename(new_app, bundle) {
+        if let Err(e) = fs::rename(&old, bundle) {
+            tracing::error!("update rollback failed for {}: {e}", bundle.display());
+        }
+        return Err(anyhow::Error::new(err).context("install new app"));
+    }
+    Ok(())
+}
+
+/// macOS apply: stage next to the bundle, verify, swap. `bundle` is the running `X.app`.
+pub fn apply_bundle(zip: &Path, bundle: &Path, version: &semver::Version, tools: &dyn MacTools) -> Result<()> {
+    let parent = bundle.parent().ok_or_else(|| anyhow!("bundle has no parent directory"))?;
+    let stage = parent.join(format!("{MAC_STAGE_PREFIX}{version}"));
+    if stage.exists() {
+        fs::remove_dir_all(&stage).context("clear staging directory")?;
+    }
+    fs::create_dir_all(&stage).context("create staging directory")?;
+    let result = stage_and_swap(zip, bundle, &stage, tools);
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
+fn stage_and_swap(zip: &Path, bundle: &Path, stage: &Path, tools: &dyn MacTools) -> Result<()> {
+    tools.extract(zip, stage).context("extract update")?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(stage).context("read staging directory")? {
+        names.push(entry?.file_name().to_string_lossy().into_owned());
+    }
+    check_stage_listing(&names, RELEASE_APP_NAME)?;
+    let new_app = stage.join(RELEASE_APP_NAME);
+    tools.verify(&new_app).context("signature check of the new app failed")?;
+    if let Some(req) = tools.requirements_output(bundle).as_deref().and_then(parse_designated_requirement) {
+        tools
+            .verify_requirement(&new_app, &req)
+            .context("the new app is not signed by the same identity as the running one")?;
+    }
+    swap_bundle(bundle, &new_app)
+}
+
+/// Leftovers of a previous macOS update among `names` (entries of the bundle's parent).
+pub fn mac_leftovers(names: &[String], bundle_name: &str) -> Vec<String> {
+    let old = format!("{bundle_name}.old");
+    names.iter().filter(|n| **n == old || n.starts_with(MAC_STAGE_PREFIX)).cloned().collect()
+}
+
+/// Best-effort removal of `<bundle>.old` and stale stage dirs next to the bundle.
+pub fn cleanup_mac(parent: &Path, bundle_name: &str) {
+    let Ok(entries) = fs::read_dir(parent) else { return };
+    let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    for name in mac_leftovers(&names, bundle_name) {
+        let _ = fs::remove_dir_all(parent.join(name));
+    }
 }
 
 /// Extracts `zip` and swaps the files into `install_dir`, keeping the old ones as `*.old`.
@@ -442,11 +740,22 @@ pub fn cleanup_old(install_dir: &Path) {
         }
     }
     let _ = fs::remove_dir_all(install_dir.join(STAGE_DIR));
+    if cfg!(target_os = "macos")
+        && let Some(exe) = crate::daemon_host::launcher_exe()
+        && let Some(name) = bundle_root(&exe).and_then(|b| b.file_name().map(|n| n.to_string_lossy().into_owned()))
+    {
+        cleanup_mac(install_dir, &name);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fixtures below are Windows releases regardless of the host platform.
+    fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Release>> {
+        parse_release_for(json, current, Platform::WindowsX64)
+    }
 
     fn ver(s: &str) -> semver::Version {
         semver::Version::parse(s).unwrap()
@@ -498,7 +807,6 @@ mod tests {
     fn missing_assets_are_an_error() {
         let only_zip = release_json("v0.2.0", false, false, &ASSETS[..1]);
         assert!(parse_release(&only_zip, &ver("0.1.0")).is_err());
-        assert!(parse_release(&release_json("v0.2.0", false, false, &[]), &ver("0.1.0")).is_err());
     }
 
     #[test]
@@ -724,5 +1032,308 @@ mod tests {
     #[test]
     fn current_version_parses() {
         let _ = current_version();
+    }
+
+    // ---- platform / macOS ----
+
+    const MAC_ASSETS: [&str; 2] = ["sich-0.2.0-macos-arm64.zip", "sich-0.2.0-macos-arm64.zip.sha256"];
+
+    #[test]
+    fn asset_names_per_platform() {
+        let v = ver("1.2.3");
+        assert_eq!(asset_name(&v, Platform::WindowsX64).unwrap(), "sich-1.2.3-windows-x64.zip");
+        assert_eq!(asset_name(&v, Platform::MacArm64).unwrap(), "sich-1.2.3-macos-arm64.zip");
+        assert!(asset_name(&v, Platform::Other).is_none());
+    }
+
+    #[test]
+    fn platform_detection() {
+        assert_eq!(Platform::detect("windows", "x86_64"), Platform::WindowsX64);
+        assert_eq!(Platform::detect("macos", "aarch64"), Platform::MacArm64);
+        assert_eq!(Platform::detect("macos", "x86_64"), Platform::Other);
+        assert_eq!(Platform::detect("linux", "x86_64"), Platform::Other);
+        assert_eq!(Platform::detect("windows", "aarch64"), Platform::Other);
+    }
+
+    #[test]
+    fn mac_release_is_parsed_for_mac_only() {
+        let json = release_json("v0.2.0", false, false, &MAC_ASSETS);
+        let r = parse_release_for(&json, &ver("0.1.0"), Platform::MacArm64).unwrap().unwrap();
+        assert_eq!(r.zip_name, "sich-0.2.0-macos-arm64.zip");
+        assert_eq!(r.sha_url, "https://x/sich-0.2.0-macos-arm64.zip.sha256");
+        assert!(parse_release_for(&json, &ver("0.1.0"), Platform::WindowsX64).unwrap().is_none());
+    }
+
+    #[test]
+    fn release_without_platform_asset_is_no_update() {
+        let win_only = release_json("v0.2.0", false, false, &ASSETS);
+        assert!(parse_release_for(&win_only, &ver("0.1.0"), Platform::MacArm64).unwrap().is_none());
+        let empty = release_json("v0.2.0", false, false, &[]);
+        for p in [Platform::WindowsX64, Platform::MacArm64] {
+            assert!(parse_release_for(&empty, &ver("0.1.0"), p).unwrap().is_none());
+        }
+        assert!(parse_release_for(&win_only, &ver("0.1.0"), Platform::Other).unwrap().is_none());
+        // Zip without its checksum stays an error.
+        let no_sha = release_json("v0.2.0", false, false, &MAC_ASSETS[..1]);
+        assert!(parse_release_for(&no_sha, &ver("0.1.0"), Platform::MacArm64).is_err());
+    }
+
+    #[test]
+    fn bundle_root_maps_exe_to_app() {
+        assert_eq!(
+            bundle_root(Path::new("/Applications/Sich.app/Contents/MacOS/sich")),
+            Some(PathBuf::from("/Applications/Sich.app"))
+        );
+        assert!(bundle_root(Path::new("/repo/target/release/sich")).is_none());
+        assert!(bundle_root(Path::new("sich")).is_none());
+    }
+
+    #[test]
+    fn install_dir_depends_on_platform() {
+        let mac_exe = Path::new("/Applications/Sich.app/Contents/MacOS/sich");
+        assert_eq!(install_dir_for(mac_exe, true), Some(PathBuf::from("/Applications")));
+        assert_eq!(install_dir_for(mac_exe, false), Some(PathBuf::from("/Applications/Sich.app/Contents/MacOS")));
+        assert!(install_dir_for(Path::new("/repo/target/release/sich"), true).is_none());
+        assert_eq!(
+            install_dir_for(Path::new("/repo/target/release/sich"), false),
+            Some(PathBuf::from("/repo/target/release"))
+        );
+    }
+
+    #[test]
+    fn translocation_is_detected() {
+        assert!(is_translocated(Path::new("/private/var/folders/x/AppTranslocation/ABC/d/Sich.app")));
+        assert!(is_translocated(Path::new("\\private\\var\\AppTranslocation\\ABC\\d\\Sich.app")));
+        assert!(!is_translocated(Path::new("/Applications/Sich.app")));
+    }
+
+    #[test]
+    fn block_reason_decisions() {
+        let exe = Path::new("/Applications/Sich.app/Contents/MacOS/sich");
+        assert_eq!(block_reason(exe, true, |_| true), None);
+        assert_eq!(block_reason(exe, true, |_| false), Some(BlockReason::MoveToApplications));
+        assert_eq!(
+            block_reason(Path::new("/repo/target/release/sich"), true, |_| true),
+            Some(BlockReason::NotInBundle)
+        );
+        let moved = Path::new("/private/var/AppTranslocation/ABC/d/Sich.app/Contents/MacOS/sich");
+        assert_eq!(block_reason(moved, true, |_| true), Some(BlockReason::MoveToApplications));
+        // Windows is never blocked here, whatever the path looks like.
+        assert_eq!(block_reason(Path::new("C:/x/sich.exe"), false, |_| false), None);
+        assert_eq!(block_reason(moved, false, |_| false), None);
+    }
+
+    #[test]
+    fn dir_writable_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(dir_writable(dir.path()));
+        assert!(!dir_writable(&dir.path().join("missing")));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn designated_requirement_parsing() {
+        let out = "Executable=/Applications/Sich.app/Contents/MacOS/sich\ndesignated => identifier \"dev.sich.app\" and certificate leaf = H\"abcdef\"\n";
+        assert_eq!(
+            parse_designated_requirement(out).unwrap(),
+            "identifier \"dev.sich.app\" and certificate leaf = H\"abcdef\""
+        );
+        assert!(parse_designated_requirement("designated => cdhash H\"abc\"\n").is_none());
+        assert!(parse_designated_requirement("Executable=/x\n").is_none());
+        assert!(parse_designated_requirement("designated =>\n").is_none());
+        assert!(parse_designated_requirement("").is_none());
+    }
+
+    #[test]
+    fn stage_listing_check() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        check_stage_listing(&n(&["Sich.app"]), "Sich.app").unwrap();
+        assert!(check_stage_listing(&n(&[]), "Sich.app").is_err());
+        assert!(check_stage_listing(&n(&["Other.app"]), "Sich.app").is_err());
+        assert!(check_stage_listing(&n(&["Sich.app", "__MACOSX"]), "Sich.app").is_err());
+    }
+
+    #[test]
+    fn relaunch_exe_maps_renamed_bundle() {
+        assert_eq!(
+            relaunch_exe(Path::new("/Applications/Sich.app.old/Contents/MacOS/sich")),
+            PathBuf::from("/Applications/Sich.app/Contents/MacOS/sich")
+        );
+        let live = Path::new("/Applications/Sich.app/Contents/MacOS/sich");
+        assert_eq!(relaunch_exe(live), live);
+        let plain = Path::new("/repo/target/release/sich");
+        assert_eq!(relaunch_exe(plain), plain);
+        assert_eq!(relaunch_exe(Path::new("/a/.app.old/x")), PathBuf::from("/a/.app.old/x"));
+    }
+
+    #[test]
+    fn mac_leftover_selection() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let names = n(&["Sich.app", "Sich.app.old", ".sich-update-0.2.0", "Other.app.old", "notes.txt", ".sich-update"]);
+        assert_eq!(mac_leftovers(&names, "Sich.app"), n(&["Sich.app.old", ".sich-update-0.2.0"]));
+    }
+
+    #[test]
+    fn cleanup_mac_removes_only_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        for sub in ["Sich.app", "Sich.app.old", ".sich-update-0.2.0", "Other.app.old"] {
+            fs::create_dir_all(d.join(sub).join("inner")).unwrap();
+        }
+        cleanup_mac(d, "Sich.app");
+        assert!(d.join("Sich.app").exists());
+        assert!(d.join("Other.app.old").exists());
+        assert!(!d.join("Sich.app.old").exists());
+        assert!(!d.join(".sich-update-0.2.0").exists());
+        cleanup_mac(&d.join("missing"), "Sich.app");
+    }
+
+    use std::cell::RefCell;
+
+    struct FakeTools {
+        /// Entries created in the stage dir by `extract` (relative paths; trailing `/` = dir).
+        entries: Vec<&'static str>,
+        verify_ok: bool,
+        requirements: Option<&'static str>,
+        requirement_ok: bool,
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl FakeTools {
+        fn new() -> Self {
+            FakeTools {
+                entries: vec!["Sich.app/Contents/MacOS/sich"],
+                verify_ok: true,
+                requirements: None,
+                requirement_ok: true,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MacTools for FakeTools {
+        fn extract(&self, _zip: &Path, dest: &Path) -> Result<()> {
+            self.calls.borrow_mut().push("extract".into());
+            for e in &self.entries {
+                let p = dest.join(e);
+                if e.ends_with('/') {
+                    fs::create_dir_all(p)?;
+                } else {
+                    fs::create_dir_all(p.parent().unwrap())?;
+                    fs::write(p, "new")?;
+                }
+            }
+            Ok(())
+        }
+
+        fn verify(&self, _app: &Path) -> Result<()> {
+            self.calls.borrow_mut().push("verify".into());
+            if self.verify_ok { Ok(()) } else { bail!("bad signature") }
+        }
+
+        fn requirements_output(&self, _app: &Path) -> Option<String> {
+            self.requirements.map(str::to_string)
+        }
+
+        fn verify_requirement(&self, _app: &Path, requirement: &str) -> Result<()> {
+            self.calls.borrow_mut().push(format!("req:{requirement}"));
+            if self.requirement_ok { Ok(()) } else { bail!("requirement not met") }
+        }
+    }
+
+    fn fake_install() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("Sich.app");
+        fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        fs::write(bundle.join("Contents/MacOS/sich"), "old").unwrap();
+        (dir, bundle)
+    }
+
+    fn no_stage_left(dir: &Path) -> bool {
+        fs::read_dir(dir).unwrap().flatten().all(|e| !e.file_name().to_string_lossy().starts_with(".sich-update-"))
+    }
+
+    #[test]
+    fn bundle_apply_swaps_and_keeps_old() {
+        let (dir, bundle) = fake_install();
+        let tools = FakeTools::new();
+        apply_bundle(Path::new("u.zip"), &bundle, &ver("0.2.0"), &tools).unwrap();
+        assert_eq!(read(bundle.join("Contents/MacOS/sich")), "new");
+        assert_eq!(read(dir.path().join("Sich.app.old/Contents/MacOS/sich")), "old");
+        assert!(no_stage_left(dir.path()));
+        assert_eq!(*tools.calls.borrow(), ["extract", "verify"]);
+    }
+
+    #[test]
+    fn bundle_apply_replaces_previous_backup() {
+        let (dir, bundle) = fake_install();
+        fs::create_dir_all(dir.path().join("Sich.app.old/stale")).unwrap();
+        apply_bundle(Path::new("u.zip"), &bundle, &ver("0.2.0"), &FakeTools::new()).unwrap();
+        assert!(!dir.path().join("Sich.app.old/stale").exists());
+        assert_eq!(read(dir.path().join("Sich.app.old/Contents/MacOS/sich")), "old");
+    }
+
+    #[test]
+    fn bundle_apply_checks_designated_requirement_when_signed() {
+        let (_dir, bundle) = fake_install();
+        let mut tools = FakeTools::new();
+        tools.requirements = Some("Executable=/x\ndesignated => identifier \"a\"\n");
+        apply_bundle(Path::new("u.zip"), &bundle, &ver("0.2.0"), &tools).unwrap();
+        assert_eq!(*tools.calls.borrow(), ["extract", "verify", "req:identifier \"a\""]);
+    }
+
+    #[test]
+    fn bundle_apply_skips_requirement_for_adhoc_current_app() {
+        let (_dir, bundle) = fake_install();
+        let mut tools = FakeTools::new();
+        tools.requirements = Some("designated => cdhash H\"abc\"\n");
+        apply_bundle(Path::new("u.zip"), &bundle, &ver("0.2.0"), &tools).unwrap();
+        assert_eq!(*tools.calls.borrow(), ["extract", "verify"]);
+    }
+
+    fn assert_untouched(dir: &Path, bundle: &Path) {
+        assert_eq!(read(bundle.join("Contents/MacOS/sich")), "old");
+        assert!(!dir.join("Sich.app.old").exists());
+        assert!(no_stage_left(dir));
+    }
+
+    #[test]
+    fn bundle_apply_rejects_requirement_mismatch() {
+        let (dir, bundle) = fake_install();
+        let mut tools = FakeTools::new();
+        tools.requirements = Some("designated => identifier \"a\"\n");
+        tools.requirement_ok = false;
+        assert!(apply_bundle(Path::new("u.zip"), &bundle, &ver("0.2.0"), &tools).is_err());
+        assert_untouched(dir.path(), &bundle);
+    }
+
+    #[test]
+    fn bundle_apply_rejects_bad_signature() {
+        let (dir, bundle) = fake_install();
+        let mut tools = FakeTools::new();
+        tools.verify_ok = false;
+        assert!(apply_bundle(Path::new("u.zip"), &bundle, &ver("0.2.0"), &tools).is_err());
+        assert_untouched(dir.path(), &bundle);
+    }
+
+    #[test]
+    fn bundle_apply_rejects_wrong_zip_layout() {
+        for entries in [vec!["Sich.app/x", "extra.txt"], vec!["Other.app/x"], vec![]] {
+            let (dir, bundle) = fake_install();
+            let mut tools = FakeTools::new();
+            tools.entries = entries;
+            assert!(apply_bundle(Path::new("u.zip"), &bundle, &ver("0.2.0"), &tools).is_err());
+            assert_untouched(dir.path(), &bundle);
+        }
+    }
+
+    #[test]
+    fn swap_rolls_back_when_install_fails() {
+        let (dir, bundle) = fake_install();
+        // The staged app does not exist, so the second rename fails.
+        let err = swap_bundle(&bundle, &dir.path().join("missing.app")).unwrap_err();
+        assert!(format!("{err:#}").contains("install new app"));
+        assert_eq!(read(bundle.join("Contents/MacOS/sich")), "old");
+        assert!(!dir.path().join("Sich.app.old").exists());
     }
 }
