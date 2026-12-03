@@ -111,6 +111,14 @@ function Get-ReleaseMode(
     return (& $r 'attach' '')
 }
 
+# Decides how local master relates to origin/master: 'up-to-date' (behind = 0, ahead is fine),
+# 'fast-forward' (only behind) or 'diverged' (both ahead and behind).
+function Get-SyncAction([int]$Ahead, [int]$Behind) {
+    if ($Behind -le 0) { return 'up-to-date' }
+    if ($Ahead -le 0) { return 'fast-forward' }
+    return 'diverged'
+}
+
 # Platforms (windows-x64, macos-arm64) whose zip is missing from a release's asset names.
 function Get-MissingPlatforms([string[]]$AssetNames, [string]$Version) {
     $missing = @()

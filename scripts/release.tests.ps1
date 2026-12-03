@@ -66,6 +66,12 @@ Assert-Equal (Mode $bad) 'error' 'mode: asset exists without force'
 $bad.Force = $true
 Assert-Equal (Mode $bad) 'attach' 'mode: asset exists with force'
 
+Assert-Equal (Get-SyncAction -Ahead 0 -Behind 0) 'up-to-date' 'sync: 0/0'
+Assert-Equal (Get-SyncAction -Ahead 3 -Behind 0) 'up-to-date' 'sync: ahead only'
+Assert-Equal (Get-SyncAction -Ahead 0 -Behind 2) 'fast-forward' 'sync: behind only'
+Assert-Equal (Get-SyncAction -Ahead 1 -Behind 1) 'diverged' 'sync: 1/1'
+Assert-Equal (Get-SyncAction -Ahead 5 -Behind 7) 'diverged' 'sync: 5/7'
+
 $names = @('sich-1.0.0-windows-x64.zip', 'sich-1.0.0-windows-x64.zip.sha256')
 Assert-Equal ((Get-MissingPlatforms $names '1.0.0') -join ',') 'macos-arm64' 'missing: macos'
 Assert-Equal ((Get-MissingPlatforms @('sich-1.0.0-macos-arm64.zip') '1.0.0') -join ',') 'windows-x64' 'missing: windows'

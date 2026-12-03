@@ -102,6 +102,16 @@ release_mode() {
     RELEASE_MODE=attach
 }
 
+# release_sync_action AHEAD BEHIND -> sets RELEASE_SYNC to up-to-date | fast-forward | diverged
+# (behind 0 = up-to-date even when ahead; only behind = fast-forward; both = diverged).
+release_sync_action() {
+    local ahead="$1" behind="$2"
+    if [ "$behind" -le 0 ]; then RELEASE_SYNC=up-to-date
+    elif [ "$ahead" -le 0 ]; then RELEASE_SYNC=fast-forward
+    else RELEASE_SYNC=diverged
+    fi
+}
+
 # missing_platforms VERSION < asset names (one per line) -> prints missing platforms, space separated
 missing_platforms() {
     local names p out=""

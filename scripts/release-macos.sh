@@ -43,6 +43,22 @@ IDENTITY_NAME="${SICH_SIGN_IDENTITY:-Sich Self-Signed}"
 SIGN_HASH="$(security find-identity -p codesigning | awk -v n="\"$IDENTITY_NAME\"" 'index($0, n) { print $2; exit }')"
 [ -n "$SIGN_HASH" ] || die "signing identity \"$IDENTITY_NAME\" not found; run scripts/macos-signing-cert.sh --import-local"
 
+[ -z "$(git status --porcelain)" ] || die "working tree is not clean"
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+[ "$BRANCH" = master ] || die "must be on master (currently '$BRANCH')"
+git fetch origin --tags || die "git fetch failed"
+# Sync first: a pull changes Cargo.toml, which the version logic below reads.
+COUNTS="$(git rev-list --left-right --count HEAD...origin/master)" || die "git rev-list failed"
+read -r AHEAD BEHIND <<<"$COUNTS"
+release_sync_action "$AHEAD" "$BEHIND"
+case "$RELEASE_SYNC" in
+    fast-forward)
+        git merge --ff-only origin/master || die "git merge --ff-only origin/master failed"
+        echo "Synced with origin/master (+$BEHIND commits)" ;;
+    diverged)
+        die "local master and origin/master have diverged (ahead $AHEAD, behind $BEHIND); resolve manually (e.g. git pull --rebase) and rerun" ;;
+esac
+
 CURRENT="$(get_workspace_version < Cargo.toml)"
 IMPLICIT=0
 if [ -z "$VERSION" ] && [ -z "$BUMP" ]; then IMPLICIT=1; VERSION="$CURRENT"; fi
@@ -56,7 +72,6 @@ semver_valid "$VERSION" || die "invalid version '$VERSION' (expected x.y.z)"
 
 TAG="v$VERSION"
 ZIPNAME="sich-$VERSION-$PLATFORM.zip"
-[ -z "$(git status --porcelain)" ] || die "working tree is not clean"
 gh auth status >/dev/null 2>&1 || die "gh is not authenticated; run gh auth login"
 REMOTE_TAG="$(git ls-remote --tags origin "refs/tags/$TAG")" || die "git ls-remote failed"
 TAG_EXISTS=0; [ -n "$REMOTE_TAG" ] && TAG_EXISTS=1
@@ -65,7 +80,6 @@ TAG_EXISTS=0; [ -n "$REMOTE_TAG" ] && TAG_EXISTS=1
 HEAD_IS_TAG=0; CARGO_MATCHES=1; RELEASE_EXISTS=0; ASSET_EXISTS=0; BUMP_FLAG=0
 [ -n "$BUMP" ] && BUMP_FLAG=1
 if [ "$TAG_EXISTS" = 1 ] && [ "$BUMP_FLAG" = 0 ]; then
-    git fetch origin --tags || die "git fetch failed"
     HEAD_SHA="$(git rev-parse HEAD)"
     TAG_COMMIT="$(git rev-parse --verify --quiet "$TAG^{commit}" || true)"
     [ -n "$TAG_COMMIT" ] && [ "$HEAD_SHA" = "$TAG_COMMIT" ] && HEAD_IS_TAG=1
@@ -83,8 +97,6 @@ MODE="$RELEASE_MODE"
 DRY_NOTE=""; [ "$DRY_RUN" = 1 ] && DRY_NOTE=" (dry run)"
 
 if [ "$MODE" = create ]; then
-    BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-    [ "$BRANCH" = master ] || die "must be on master (currently '$BRANCH')"
     [ "$(semver_cmp "$VERSION" "$CURRENT")" = 1 ] || die "new version $VERSION must be greater than current $CURRENT"
     [ -z "$(git tag --list "$TAG")" ] || die "tag $TAG already exists locally"
     echo "Mode: create. Releasing $CURRENT -> $VERSION$DRY_NOTE"

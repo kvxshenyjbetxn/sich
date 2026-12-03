@@ -54,6 +54,13 @@ eq "$(mode 0.1.53 0 0 1 1 1 0 0 0)" error 'mode: tag without release'
 eq "$(mode 0.1.53 0 0 1 1 1 1 1 0)" error 'mode: asset exists without force'
 eq "$(mode 0.1.53 0 0 1 1 1 1 1 1)" attach 'mode: asset exists with force'
 
+sync_of() { release_sync_action "$@"; echo "$RELEASE_SYNC"; }
+eq "$(sync_of 0 0)" up-to-date 'sync: 0/0'
+eq "$(sync_of 3 0)" up-to-date 'sync: ahead only'
+eq "$(sync_of 0 2)" fast-forward 'sync: behind only'
+eq "$(sync_of 1 1)" diverged 'sync: 1/1'
+eq "$(sync_of 5 7)" diverged 'sync: 5/7'
+
 NAMES=$'sich-1.0.0-windows-x64.zip\nsich-1.0.0-windows-x64.zip.sha256'
 eq "$(printf '%s\n' "$NAMES" | missing_platforms 1.0.0)" macos-arm64 'missing: macos'
 eq "$(printf 'sich-1.0.0-macos-arm64.zip\n' | missing_platforms 1.0.0)" windows-x64 'missing: windows'

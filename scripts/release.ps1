@@ -31,6 +31,24 @@ $cargoToml = Join-Path $root 'Cargo.toml'
 
 # 1. Preconditions common to both modes
 if ($Version -and $Bump) { throw 'Specify only one of -Version and -Bump' }
+$status = git status --porcelain
+if ($LASTEXITCODE -ne 0) { throw 'git status failed' }
+if ($status) { throw 'Working tree is not clean' }
+$branch = (git rev-parse --abbrev-ref HEAD).Trim()
+if ($LASTEXITCODE -ne 0) { throw 'git rev-parse failed' }
+if ($branch -ne 'master') { throw "Must be on master (currently '$branch')" }
+Invoke-Native 'git fetch' { git fetch origin --tags }
+# Sync first: a pull changes Cargo.toml, which the version logic below reads.
+$counts = (git rev-list --left-right --count HEAD...origin/master | Out-String).Trim() -split '\s+'
+if ($LASTEXITCODE -ne 0 -or $counts.Count -ne 2) { throw 'git rev-list failed' }
+$ahead = [int]$counts[0]; $behind = [int]$counts[1]
+switch (Get-SyncAction -Ahead $ahead -Behind $behind) {
+    'fast-forward' {
+        Invoke-Native 'git merge --ff-only origin/master' { git merge --ff-only origin/master }
+        Write-Host "Synced with origin/master (+$behind commits)"
+    }
+    'diverged' { throw "local master and origin/master have diverged (ahead $ahead, behind $behind); resolve manually (e.g. git pull --rebase) and rerun" }
+}
 $current = Get-WorkspaceVersion (Get-Content $cargoToml -Raw)
 $implicit = (-not $Version -and -not $Bump)
 if ($implicit) { $Version = $current }
@@ -45,9 +63,6 @@ ConvertTo-SemVerParts $Version | Out-Null
 
 $tag = "v$Version"
 $zipName = "sich-$Version-$platform.zip"
-$status = git status --porcelain
-if ($LASTEXITCODE -ne 0) { throw 'git status failed' }
-if ($status) { throw 'Working tree is not clean' }
 Invoke-Native 'gh auth status' { gh auth status }
 $remoteTag = git ls-remote --tags origin "refs/tags/$tag"
 if ($LASTEXITCODE -ne 0) { throw 'git ls-remote failed' }
@@ -56,7 +71,6 @@ $tagExists = [bool]$remoteTag
 # 2. Facts for attach mode, then decide
 $headIsTag = $false; $cargoMatches = $true; $releaseExists = $false; $assetExists = $false
 if ($tagExists -and -not $Bump) {
-    Invoke-Native 'git fetch' { git fetch origin --tags }
     $head = (git rev-parse HEAD).Trim()
     $tagCommit = (git rev-parse --verify --quiet "$tag^{commit}" | Out-String).Trim()
     $headIsTag = ($tagCommit -ne '' -and $head -eq $tagCommit)
@@ -76,9 +90,6 @@ if ($decision.Mode -eq 'error') { throw $decision.Message }
 $mode = $decision.Mode
 
 if ($mode -eq 'create') {
-    $branch = (git rev-parse --abbrev-ref HEAD).Trim()
-    if ($LASTEXITCODE -ne 0) { throw 'git rev-parse failed' }
-    if ($branch -ne 'master') { throw "Must be on master (currently '$branch')" }
     if ((Compare-SemVer $Version $current) -le 0) { throw "New version $Version must be greater than current $current" }
     if (git tag --list $tag) { throw "Tag $tag already exists locally" }
     Write-Host "Mode: create. Releasing $current -> $Version$(if ($DryRun) { ' (dry run)' })"

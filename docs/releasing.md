@@ -50,20 +50,31 @@ run without `-Bump` (the script warns about it).
 pwsh scripts/release.ps1 -Version 0.2.0 -Notes "What changed"   # creates v0.2.0 with Windows assets
 ```
 ```bash
-git pull
 scripts/release-macos.sh --version 0.2.0                         # attaches the macOS assets
 
 # Mac first, then Windows
 scripts/release-macos.sh --bump patch --notes "What changed"     # creates the release with macOS assets
-git pull                                                         # on Windows
-pwsh scripts/release.ps1                                         # attaches the Windows assets
+pwsh scripts/release.ps1                                         # on Windows: attaches the Windows assets
 ```
+
+### Automatic sync
+
+At the very start (before the version is read from `Cargo.toml`) both scripts check that the
+working tree is clean and the branch is `master` (in both modes), run `git fetch origin --tags`, and
+compare local `master` with `origin/master`:
+
+- behind 0 (up to date, or only ahead): nothing to do.
+- only behind: `git merge --ff-only origin/master`, printing `Synced with origin/master (+N commits)`.
+  This also happens in dry run (it only fast-forwards the local checkout).
+- both ahead and behind (diverged): the script stops with "local master and origin/master have
+  diverged (ahead A, behind B); resolve manually (e.g. `git pull --rebase`) and rerun". It never
+  merges or rebases by itself.
 
 Attach rules (the second machine):
 
-- Clean working tree. Run `git pull` first (or `git checkout v<ver>`): the script fetches tags and
-  requires `HEAD` to be the commit of `v<ver>` and `Cargo.toml` to say `<ver>`. Otherwise it stops
-  with "v<ver> was released from <commit>; run `git pull` and retry".
+- Clean working tree, on `master`. No manual `git pull` is needed: see "Automatic sync" below. After
+  the sync the script requires `HEAD` to be the commit of `v<ver>` and `Cargo.toml` to say `<ver>`.
+  Otherwise it stops with "v<ver> was released from <commit>; run `git pull` and retry".
 - The GitHub release `v<ver>` must exist. If the tag exists but the release does not (the first
   machine died between push and `gh release create`), the script stops; rerun the create there or
   create the release by hand. It never creates the release in attach mode.
