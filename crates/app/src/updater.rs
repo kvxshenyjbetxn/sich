@@ -516,7 +516,8 @@ impl MacTools for SystemTools {
     }
 
     fn verify_requirement(&self, app: &Path, requirement: &str) -> Result<()> {
-        run_tool(std::process::Command::new("/usr/bin/codesign").arg("--verify").arg(format!("-R={requirement}")).arg(app))
+        // A separate argument starting with `=` is requirement text (not a file path).
+        run_tool(std::process::Command::new("/usr/bin/codesign").arg("--verify").arg("-R").arg(format!("={requirement}")).arg(app))
             .map(|_| ())
     }
 }
