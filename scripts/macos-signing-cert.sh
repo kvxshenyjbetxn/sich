@@ -49,8 +49,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$WORK/openssl.cnf"
 # macOS `security import` cannot read the PKCS12 encryption of OpenSSL 3 (AES-256 + PBKDF2) and
 # needs `-legacy`. LibreSSL (/usr/bin/openssl on macOS) has no such flag and already writes the old format.
 LEGACY=()
-if openssl version | grep -q '^OpenSSL 3'; then LEGACY=(-legacy); fi
-openssl pkcs12 -export "${LEGACY[@]}" -inkey "$WORK/key.pem" -in "$WORK/cert.pem" \
+if openssl version | grep -qE '^OpenSSL ([3-9]|[1-9][0-9])\.'; then LEGACY=(-legacy); fi
+openssl pkcs12 -export ${LEGACY[@]+"${LEGACY[@]}"} -inkey "$WORK/key.pem" -in "$WORK/cert.pem" \
     -name "$NAME" -out "$P12" -passout "pass:$PASSWORD"
 umask 077
 printf '%s\n' "$PASSWORD" > "$PWFILE"
