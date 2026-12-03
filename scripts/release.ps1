@@ -46,11 +46,7 @@ if ($remoteTag) { throw "Tag $tag already exists on origin" }
 
 Write-Host "Releasing $current -> $Version$(if ($DryRun) { ' (dry run)' })"
 
-$name = "sich-$Version-windows-x64"
 $dist = Join-Path $root 'dist'
-$stage = Join-Path $dist $name
-$zip = Join-Path $dist "$name.zip"
-$shaFile = "$zip.sha256"
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 
 try {
@@ -69,18 +65,10 @@ try {
     finally { Remove-Item Env:SICH_RELEASE -ErrorAction SilentlyContinue }
 
     # 5. Stage + zip + sha256
-    $files = 'sich.exe', 'sich-cli.exe', 'conpty.dll', 'OpenConsole.exe'
-    foreach ($f in $files) {
-        if (-not (Test-Path (Join-Path $root "target/release/$f"))) { throw "Missing build output: target/release/$f" }
-    }
-    if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
-    New-Item -ItemType Directory -Path $stage -Force | Out-Null
-    foreach ($f in $files) { Copy-Item (Join-Path $root "target/release/$f") $stage }
-    if (Test-Path $zip) { Remove-Item $zip -Force }
-    Compress-Archive -Path ($files | ForEach-Object { Join-Path $stage $_ }) -DestinationPath $zip
-    $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-    $line = Format-Sha256Line $hash "$name.zip"
-    [System.IO.File]::WriteAllText($shaFile, "$line`n", $utf8)
+    $packed = @(& (Join-Path $PSScriptRoot 'package-windows.ps1') -Version $Version -OutDir $dist)
+    $zip = $packed[0]
+    $shaFile = $packed[1]
+    $hash = ((Get-Content $shaFile -Raw) -split '\s+')[0]
 
     # 6. Publish
     $url = '(dry run, not published)'

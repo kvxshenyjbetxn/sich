@@ -1,0 +1,236 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump (ignored when "version" is set)
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Explicit version x.y.z (optional, overrides bump)
+        type: string
+        required: false
+        default: ''
+      notes:
+        description: Release notes (optional, otherwise auto-generated)
+        type: string
+        required: false
+        default: ''
+      dry_run:
+        description: Build and upload artifacts only; no commit, tag or release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  RUST_TOOLCHAIN: 1.100.1
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      sha: ${{ steps.ver.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Compute version
+        id: ver
+        shell: pwsh
+        env:
+          IN_BUMP: ${{ inputs.bump }}
+          IN_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . ./scripts/release-lib.ps1
+          $current = Get-WorkspaceVersion (Get-Content Cargo.toml -Raw)
+          $version = $env:IN_VERSION
+          if (-not $version) { $version = Get-BumpedVersion $current $env:IN_BUMP }
+          ConvertTo-SemVerParts $version | Out-Null
+          if ((Compare-SemVer $version $current) -le 0) { throw "New version $version must be greater than current $current" }
+          $tag = "v$version"
+          $remoteTag = git ls-remote --tags origin "refs/tags/$tag"
+          if ($LASTEXITCODE -ne 0) { throw 'git ls-remote failed' }
+          if ($remoteTag) { throw "Tag $tag already exists on origin" }
+          $sha = (git rev-parse HEAD).Trim()
+          Write-Host "Releasing $current -> $version from $sha"
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "sha=$sha" >> $env:GITHUB_OUTPUT
+
+  windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+      - uses: Swatinem/rust-cache@v2
+      - name: Set version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Version '${{ needs.prepare.outputs.version }}'
+      - name: Check
+        run: cargo check --workspace --all-targets
+      - name: Test
+        run: cargo test --workspace
+      - name: Release build
+        env:
+          SICH_RELEASE: '1'
+        run: cargo build --release
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -Version '${{ needs.prepare.outputs.version }}'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/sich-*-windows-x64.zip
+            dist/sich-*-windows-x64.zip.sha256
+          if-no-files-found: error
+
+  macos:
+    needs: prepare
+    runs-on: macos-14
+    env:
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+      MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          fetch-depth: 0
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@v2
+      - name: Set version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Version '${{ needs.prepare.outputs.version }}'
+      - name: Test
+        run: cargo test --workspace
+      - name: Import signing certificate
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_CERT_P12" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
+            if [ "$DRY_RUN" = "true" ]; then
+              echo "::warning::MACOS_CERT_P12/MACOS_CERT_PASSWORD not set; dry run falls back to ad-hoc signing"
+              exit 0
+            fi
+            echo "::error::Signing secrets MACOS_CERT_P12 and MACOS_CERT_PASSWORD are required for a real release (see docs/releasing.md)"
+            exit 1
+          fi
+          IDENTITY_NAME="${MACOS_SIGN_IDENTITY:-Sich Self-Signed}"
+          KC="$RUNNER_TEMP/sich-signing.keychain-db"
+          KC_PW="$(openssl rand -hex 24)"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/sich-cert.p12"
+          security create-keychain -p "$KC_PW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KC_PW" "$KC"
+          security import "$RUNNER_TEMP/sich-cert.p12" -k "$KC" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$RUNNER_TEMP/sich-cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PW" "$KC" >/dev/null
+          # Add to the search list (keep the existing keychains).
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          # A self-signed cert is not trusted by default. Best effort: mark it as trusted for code
+          # signing in the temp keychain. Never fatal; if it fails we sign by certificate hash below,
+          # which codesign accepts even for an untrusted identity.
+          security find-certificate -c "$IDENTITY_NAME" -p "$KC" > "$RUNNER_TEMP/sich-cert.pem"
+          security add-trusted-cert -r trustRoot -p codeSign -k "$KC" "$RUNNER_TEMP/sich-cert.pem" \
+            || echo "::warning::add-trusted-cert failed; signing by hash without trust"
+          rm -f "$RUNNER_TEMP/sich-cert.pem"
+          # `find-identity` without -v lists identities even when they are not trusted.
+          HASH="$(security find-identity -p codesigning "$KC" | awk -v n="$IDENTITY_NAME" 'index($0, "\"" n "\"") {print $2; exit}')"
+          if [ -z "$HASH" ]; then
+            echo "::error::Identity '$IDENTITY_NAME' not found in the imported p12"
+            exit 1
+          fi
+          echo "SICH_KEYCHAIN=$KC" >> "$GITHUB_ENV"
+          echo "SICH_SIGN_IDENTITY=$HASH" >> "$GITHUB_ENV"
+      - name: Bundle
+        env:
+          SICH_RELEASE: '1'
+        run: scripts/bundle-macos.sh --zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: |
+            target/release/bundle/sich-*-macos-*.zip
+            target/release/bundle/sich-*-macos-*.zip.sha256
+          if-no-files-found: error
+      - name: Delete temporary keychain
+        if: always()
+        run: |
+          if [ -n "${SICH_KEYCHAIN:-}" ]; then security delete-keychain "$SICH_KEYCHAIN" || true; fi
+          rm -f "$RUNNER_TEMP/sich-cert.p12" "$RUNNER_TEMP/sich-cert.pem"
+
+  publish:
+    needs: [prepare, windows, macos]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PREPARED_SHA: ${{ needs.prepare.outputs.sha }}
+      IN_NOTES: ${{ inputs.notes }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+      - name: Ensure master did not move
+        run: |
+          if [ "$(git rev-parse HEAD)" != "$PREPARED_SHA" ]; then
+            echo "::error::master moved since the release started (expected $PREPARED_SHA, now $(git rev-parse HEAD)). Re-run the release."
+            exit 1
+          fi
+      - name: Set version
+        shell: pwsh
+        run: ./scripts/set-version.ps1 -Version $env:VERSION
+      - name: Commit, tag, push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "release v$VERSION"
+          git tag "v$VERSION"
+          git push origin master
+          git push origin "v$VERSION"
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub release
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if [ -n "$IN_NOTES" ]; then NOTES_ARGS=(--notes "$IN_NOTES"); else NOTES_ARGS=(--generate-notes); fi
+          for attempt in 1 2 3; do
+            if gh release create "v$VERSION" \
+              "dist/sich-$VERSION-windows-x64.zip" "dist/sich-$VERSION-windows-x64.zip.sha256" \
+              "dist/sich-$VERSION-macos-arm64.zip" "dist/sich-$VERSION-macos-arm64.zip.sha256" \
+              --title "Sich v$VERSION" "${NOTES_ARGS[@]}"; then
+              break
+            fi
+            [ "$attempt" = 3 ] && exit 1
+            sleep $((5 * attempt))
+          done
+          gh release view "v$VERSION" --json url --jq .url

@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Builds a macOS Sich.app bundle (ad-hoc signed) in target/release/bundle/.
+# Builds a macOS Sich.app bundle in target/release/bundle/ (ad-hoc signed by default).
 # Usage: scripts/bundle-macos.sh [--zip]
-# Env: SICH_TOOLCHAIN (e.g. +1.100.0), SICH_BUNDLE_ID (default dev.sich.app)
+# Env: SICH_TOOLCHAIN (e.g. +1.100.0), SICH_BUNDLE_ID (default dev.sich.app),
+#      SICH_SIGN_IDENTITY (codesign identity, default "-" = ad-hoc), SICH_KEYCHAIN (optional keychain),
+#      SICH_RELEASE (passed through to cargo untouched; CI sets it to 1 so the updater is enabled).
 set -euo pipefail
 
 ZIP=0
@@ -61,13 +63,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --deep --sign - "$APP"
+SIGN_ARGS=(--force --deep --sign "${SICH_SIGN_IDENTITY:--}")
+if [ -n "${SICH_KEYCHAIN:-}" ]; then SIGN_ARGS+=(--keychain "$SICH_KEYCHAIN"); fi
+codesign "${SIGN_ARGS[@]}" "$APP"
+codesign --verify --deep --strict "$APP"
 
 if [ "$ZIP" = 1 ]; then
     case "$(uname -m)" in arm64) ARCH=arm64 ;; x86_64) ARCH=x64 ;; *) ARCH="$(uname -m)" ;; esac
-    ZIPFILE="$OUT/sich-${VERSION}-macos-${ARCH}.zip"
-    rm -f "$ZIPFILE"
+    ZIPNAME="sich-${VERSION}-macos-${ARCH}.zip"
+    ZIPFILE="$OUT/$ZIPNAME"
+    rm -f "$ZIPFILE" "$ZIPFILE.sha256"
+    # --keepParent keeps Sich.app/ at the zip root (the updater relies on it).
     ditto -c -k --keepParent "$APP" "$ZIPFILE"
+    HASH="$(shasum -a 256 "$ZIPFILE" | awk '{print $1}')"
+    printf '%s  %s\n' "$HASH" "$ZIPNAME" > "$ZIPFILE.sha256"
     echo "$ZIPFILE"
+    echo "$ZIPFILE.sha256"
 fi
 echo "$APP"

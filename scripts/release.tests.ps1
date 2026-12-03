@@ -43,4 +43,27 @@ $own = @(Get-ReleaseNotesArgs 'Fix things')
 Assert-Equal $own.Count 2 'notes are two arguments'
 Assert-Equal ($own -join '|') '--notes|Fix things' 'notes flag and text'
 
+# package-windows.ps1 with fake build outputs in temp dirs
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) "sich-pkg-test-$([guid]::NewGuid().ToString('N'))"
+try {
+    $build = Join-Path $tmp 'build'
+    New-Item -ItemType Directory -Path $build -Force | Out-Null
+    $pkg = Join-Path $PSScriptRoot 'package-windows.ps1'
+    Assert-Throws { & $pkg -Version '1.2.3' -OutDir (Join-Path $tmp 'out') -BuildDir $build } 'package: missing outputs'
+    foreach ($f in 'sich.exe', 'sich-cli.exe', 'conpty.dll', 'OpenConsole.exe') { Set-Content (Join-Path $build $f) "fake $f" }
+    $res = @(& $pkg -Version '1.2.3' -OutDir (Join-Path $tmp 'out') -BuildDir $build)
+    Assert-Equal $res.Count 2 'package: prints zip and sha'
+    Assert-Equal (Split-Path $res[0] -Leaf) 'sich-1.2.3-windows-x64.zip' 'package: zip name'
+    Assert-Equal $res[1] "$($res[0]).sha256" 'package: sha path'
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $z = [System.IO.Compression.ZipFile]::OpenRead($res[0])
+    try { $entries = ($z.Entries | ForEach-Object FullName | Sort-Object) -join '|' } finally { $z.Dispose() }
+    Assert-Equal $entries (('OpenConsole.exe', 'conpty.dll', 'sich-cli.exe', 'sich.exe' | Sort-Object) -join '|') 'package: files at zip root'
+    $bytes = [System.IO.File]::ReadAllBytes($res[1])
+    if ($bytes[-1] -ne 10 -or $bytes[-2] -eq 10) { throw 'FAIL package: sha must end with a single LF' }
+    $want = (Get-FileHash $res[0] -Algorithm SHA256).Hash.ToLowerInvariant() + '  sich-1.2.3-windows-x64.zip' + "`n"
+    Assert-Equal ([System.Text.Encoding]::UTF8.GetString($bytes)) $want 'package: sha content'
+}
+finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+
 Write-Host 'release.tests.ps1: all checks passed'
