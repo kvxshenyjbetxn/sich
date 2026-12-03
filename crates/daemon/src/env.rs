@@ -58,7 +58,7 @@ pub fn build_env(base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
 }
 
 /// The environment the terminals should start from (before `build_env`).
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn base_env() -> Vec<(OsString, OsString)> {
     #[cfg(windows)]
     {
@@ -71,6 +71,7 @@ pub fn base_env() -> Vec<(OsString, OsString)> {
 }
 
 /// Sets the forced vars without filtering anything else.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn with_forced(base: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
     let mut out: Vec<(OsString, OsString)> = Vec::with_capacity(base.len() + 4);
     for (k, v) in base.into_iter().chain(forced_vars()) {

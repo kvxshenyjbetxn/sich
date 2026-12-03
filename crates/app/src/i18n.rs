@@ -202,6 +202,7 @@ pub enum Tr {
     TrayShow,
     TrayQuit,
     TrayRestart,
+    MenuHide,
     QuitConfirmTitle,
     QuitConfirmText,
     Quit,
@@ -663,12 +664,19 @@ pub enum Tr {
     PhoneGettingCode,
     PhoneRevoke,
     PhoneNoDevices,
+    #[cfg_attr(not(windows), allow(dead_code))]
     PhoneFwDirect,
+    #[cfg_attr(not(windows), allow(dead_code))]
     PhoneFwAllowed,
+    #[cfg_attr(not(windows), allow(dead_code))]
     PhoneFwBlocked,
+    #[cfg_attr(not(windows), allow(dead_code))]
     PhoneFwAdd,
+    #[cfg_attr(not(windows), allow(dead_code))]
     PhoneFwRemove,
+    #[cfg_attr(not(windows), allow(dead_code))]
     PhoneFwHint,
+    #[cfg_attr(not(windows), allow(dead_code))]
     PhoneFwCancelled,
 }
 
@@ -835,6 +843,7 @@ impl Tr {
         Tr::TrayShow,
         Tr::TrayQuit,
         Tr::TrayRestart,
+        Tr::MenuHide,
         Tr::QuitConfirmTitle,
         Tr::QuitConfirmText,
         Tr::Quit,
@@ -3371,6 +3380,11 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Uk => "Показати Sich",
             Ru => "Показать Sich",
             En => "Show Sich",
+        },
+        Tr::MenuHide => match lang {
+            Uk => "Сховати Sich",
+            Ru => "Скрыть Sich",
+            En => "Hide Sich",
         },
         Tr::TrayRestart => match lang {
             Uk => "Перезапустити Sich",

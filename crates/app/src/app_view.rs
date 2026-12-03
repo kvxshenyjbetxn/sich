@@ -188,6 +188,8 @@ pub struct AppView {
     events_rx: Option<UnboundedReceiver<UiEvent>>,
     tray: Option<Tray>,
     tray_lang: i18n::Language,
+    /// Language of the native app menu (macOS), to rebuild it on a language change.
+    menu_lang: i18n::Language,
     /// Session loaded at startup, consumed by the restore.
     saved: Option<Session>,
     /// Whether the terminal restore decision was made (once per run).
@@ -398,6 +400,7 @@ impl AppView {
             events_rx: Some(events.1),
             tray: None,
             tray_lang: settings::language(cx),
+            menu_lang: settings::language(cx),
             saved,
             restored: false,
             restore_targets: Vec::new(),
@@ -861,17 +864,21 @@ impl AppView {
 
     /// The window's close button / Alt+F4: hide to the tray, or quit.
     fn on_close_requested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.client.snapshot().status, ConnStatus::Incompatible { .. }) {
-            self.quit_ui_only(cx);
-            return;
-        }
-        match self.hwnd {
-            Some(hwnd) if self.tray.is_some() && settings::get(cx).close_to_tray => {
+        let incompatible = matches!(self.client.snapshot().status, ConnStatus::Incompatible { .. });
+        // Windows hides through the native handle; macOS hides the whole app.
+        let can_hide = self.hwnd.is_some() || cfg!(target_os = "macos");
+        match tray::close_action(incompatible, can_hide, self.tray.is_some(), settings::get(cx).close_to_tray) {
+            tray::CloseAction::QuitUiOnly => self.quit_ui_only(cx),
+            tray::CloseAction::HideToTray => {
                 self.hidden_to_tray = true;
                 self.sync_right_worktree(cx);
-                win_show::hide(hwnd);
+                if let Some(hwnd) = self.hwnd {
+                    win_show::hide(hwnd);
+                }
+                #[cfg(target_os = "macos")]
+                cx.hide();
             }
-            _ => self.request_quit(window, cx),
+            tray::CloseAction::RequestQuit => self.request_quit(window, cx),
         }
     }
 
@@ -1207,8 +1214,12 @@ impl AppView {
     }
 
     fn update_tray(&mut self, infos: &[TerminalInfo], cx: &mut Context<Self>) {
-        let Some(tray) = self.tray.as_mut() else { return };
         let lang = settings::language(cx);
+        if lang != self.menu_lang {
+            crate::app_menu::install(lang, cx);
+            self.menu_lang = lang;
+        }
+        let Some(tray) = self.tray.as_mut() else { return };
         if lang != self.tray_lang {
             tray.set_language(lang);
             self.tray_lang = lang;

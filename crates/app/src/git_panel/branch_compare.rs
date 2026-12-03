@@ -23,7 +23,7 @@ use super::*;
 use crate::pr_store::PrEntry;
 use crate::workspace::normalize_path;
 
-const MONO: &str = "Cascadia Mono";
+const MONO: &str = crate::fonts::UI_MONO;
 /// A finished comparison is recomputed at least this often, even if nothing we can see changed
 /// (the base branch may have moved after a fetch from a terminal).
 const STALE_AFTER: Duration = Duration::from_secs(30);

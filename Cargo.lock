@@ -7420,7 +7420,6 @@ dependencies = [
  "anyhow",
  "dirs 6.0.0",
  "rusqlite",
- "serde",
  "serde_json",
  "tempfile",
 ]

@@ -8,7 +8,7 @@ pub const DEFAULT_SIZE: f32 = 14.0;
 
 #[derive(Clone)]
 pub struct TermSettings {
-    /// Explicit font family; `None` picks Cascadia Mono, then Consolas.
+    /// Explicit font family; `None` picks the first installed platform default (see `fonts`).
     pub font: Option<String>,
     pub size: f32,
     pub line_height: f32,
@@ -31,11 +31,7 @@ impl TermSettings {
         {
             return f.clone().into();
         }
-        if names.iter().any(|n| n == "Cascadia Mono") {
-            "Cascadia Mono".into()
-        } else {
-            "Consolas".into()
-        }
+        crate::fonts::pick_installed(crate::fonts::TERMINAL_CANDIDATES, &names).into()
     }
 
     /// Cell height in pixels.

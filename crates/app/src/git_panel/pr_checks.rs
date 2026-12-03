@@ -23,7 +23,7 @@ use crate::pr_store::{DetailState, PrAction, PrEntry, Tone};
 use crate::sidebar::now_unix_ms;
 
 const LOG_MAX_H: f32 = 220.;
-const MONO: &str = "Cascadia Mono";
+const MONO: &str = crate::fonts::UI_MONO;
 /// Long check output is clipped to this many characters.
 const OUTPUT_CLIP: usize = 1500;
 const MAX_CONFLICT_FILES: usize = 30;

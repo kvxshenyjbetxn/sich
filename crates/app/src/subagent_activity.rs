@@ -148,7 +148,7 @@ enum Layout {
     Terminal,
 }
 
-const LOG_FONT: &str = "Cascadia Mono";
+const LOG_FONT: &str = crate::fonts::UI_MONO;
 
 pub(crate) struct ActivityView {
     label: SharedString,

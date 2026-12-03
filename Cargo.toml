@@ -26,7 +26,6 @@ dirs = "6"
 anyhow = "1"
 thiserror = "2"
 parking_lot = "0.12"
-log = "0.4"
 
 sich-proto = { path = "crates/proto" }
 sich-daemon = { path = "crates/daemon" }
@@ -35,7 +34,6 @@ sich-hooks = { path = "crates/hooks" }
 sich-git = { path = "crates/git" }
 sich-orch = { path = "crates/orch" }
 sich-gateway = { path = "crates/gateway" }
-sich-remote-proto = { path = "crates/remote-proto" }
 
 # Smaller debug builds: line numbers in our code, no debug info for dependencies.
 [profile.dev]

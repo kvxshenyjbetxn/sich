@@ -1,5 +1,5 @@
-//! System tray: icon, tooltip with agent counts and the show/quit menu (Windows only; elsewhere
-//! `Tray::new` fails and the app simply has no tray). The pure helpers are tested everywhere.
+//! System tray: icon, tooltip with agent counts and the show/quit menu (Windows tray, macOS menu bar
+//! status item; elsewhere `Tray::new` fails and the app simply has no tray). The pure helpers are tested everywhere.
 
 use futures::channel::mpsc::UnboundedSender;
 use sich_proto::{AgentState, TerminalInfo};
@@ -53,32 +53,73 @@ pub fn tray_tooltip(lang: Language, waiting: usize, working: usize) -> String {
     if parts.is_empty() { "Sich".to_string() } else { format!("Sich \u{2014} {}", parts.join(", ")) }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use imp::Tray;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 pub struct Tray;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos")))]
 impl Tray {
     pub fn new(_lang: Language, _tooltip: &str, _tx: UnboundedSender<UiEvent>) -> anyhow::Result<Self> {
-        anyhow::bail!("system tray is only supported on Windows")
+        anyhow::bail!("system tray is only supported on Windows and macOS")
     }
     pub fn set_language(&mut self, _lang: Language) {}
     pub fn set_tooltip(&mut self, _text: &str) {}
 }
 
-#[cfg(windows)]
+/// What the window's close button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAction {
+    /// The daemon is incompatible: close the UI only, leave the daemon alone.
+    QuitUiOnly,
+    /// Hide the window; the tray / menu bar icon brings it back.
+    HideToTray,
+    /// Quit Sich, asking first when agents are busy.
+    RequestQuit,
+}
+
+/// Decides the close button's effect. `can_hide`: the platform can hide the window (a native
+/// handle on Windows, always on macOS); `has_tray`: the tray icon exists.
+pub fn close_action(incompatible: bool, can_hide: bool, has_tray: bool, close_to_tray: bool) -> CloseAction {
+    if incompatible {
+        CloseAction::QuitUiOnly
+    } else if can_hide && has_tray && close_to_tray {
+        CloseAction::HideToTray
+    } else {
+        CloseAction::RequestQuit
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
 mod imp {
     use super::*;
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+    #[cfg(windows)]
+    use tray_icon::{MouseButton, MouseButtonState};
 
     const ID_SHOW: &str = "sich-tray-show";
     const ID_RESTART: &str = "sich-tray-restart";
     const ID_QUIT: &str = "sich-tray-quit";
     /// Ordinal of the icon embedded by `app.rc` (`1 ICON assets/icon.ico`).
+    #[cfg(windows)]
     const ICON_ORDINAL: u16 = 1;
+    /// Monochrome 44x44 menu bar icon (`icongen --png 44 assets/tray-template.svg assets/tray-template.png`).
+    #[cfg(target_os = "macos")]
+    const MENU_BAR_ICON: &[u8] = include_bytes!("../assets/tray-template.png");
+
+    #[cfg(windows)]
+    fn load_icon() -> anyhow::Result<Icon> {
+        Icon::from_resource(ICON_ORDINAL, None).map_err(|e| anyhow::anyhow!("load tray icon: {e}"))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load_icon() -> anyhow::Result<Icon> {
+        let img = image::load_from_memory_with_format(MENU_BAR_ICON, image::ImageFormat::Png)?.into_rgba8();
+        let (w, h) = img.dimensions();
+        Icon::from_rgba(img.into_raw(), w, h).map_err(|e| anyhow::anyhow!("load tray icon: {e}"))
+    }
 
     pub struct Tray {
         icon: TrayIcon,
@@ -98,17 +139,25 @@ mod imp {
         /// Creates the icon. Must run on the thread that pumps Win32 messages (the GPUI main
         /// thread). Events are forwarded into `tx`.
         pub fn new(lang: Language, tooltip: &str, tx: UnboundedSender<UiEvent>) -> anyhow::Result<Self> {
-            let icon = Icon::from_resource(ICON_ORDINAL, None)
-                .map_err(|e| anyhow::anyhow!("load tray icon: {e}"))?;
-            let tray = TrayIconBuilder::new()
-                .with_icon(icon)
+            let builder = TrayIconBuilder::new();
+            #[cfg(windows)]
+            let builder = builder.with_icon(load_icon()?);
+            // Template: macOS recolors the monochrome icon for light/dark menu bars.
+            #[cfg(target_os = "macos")]
+            let builder = builder.with_icon_templated(load_icon()?);
+            let builder = builder
                 .with_tooltip(tooltip)
                 .with_menu(Box::new(build_menu(lang)?))
-                .with_menu_on_left_click(false)
+                // Windows: left click shows the window, the menu is on the right button.
+                // macOS: the status item always opens its menu (which has "Show").
+                .with_menu_on_left_click(cfg!(target_os = "macos"));
+            let tray = builder
                 .build()
                 .map_err(|e| anyhow::anyhow!("create tray icon: {e}"))?;
 
+            #[cfg(windows)]
             let click_tx = tx.clone();
+            #[cfg(windows)]
             TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| match ev {
                 TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
                 | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
@@ -223,6 +272,26 @@ mod tests {
         ];
         assert_eq!(agent_counts(&list), (1, 2));
         assert_eq!(agent_counts(&[]), (0, 0));
+    }
+
+    #[test]
+    fn close_action_decision_table() {
+        use CloseAction::*;
+        // Windows / macOS with everything available: hide when the setting is on.
+        assert_eq!(close_action(false, true, true, true), HideToTray);
+        assert_eq!(close_action(false, true, true, false), RequestQuit);
+        // No tray icon (creation failed) or the platform cannot hide: quit.
+        assert_eq!(close_action(false, true, false, true), RequestQuit);
+        assert_eq!(close_action(false, false, true, true), RequestQuit);
+        assert_eq!(close_action(false, false, false, false), RequestQuit);
+        // An incompatible daemon always just closes the UI.
+        for hide in [true, false] {
+            for tray in [true, false] {
+                for c2t in [true, false] {
+                    assert_eq!(close_action(true, hide, tray, c2t), QuitUiOnly);
+                }
+            }
+        }
     }
 
     #[test]

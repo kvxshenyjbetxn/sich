@@ -963,7 +963,7 @@ impl AppView {
                     .children(model.map(|m| {
                         div()
                             .flex_shrink_0()
-                            .font_family("Cascadia Mono")
+                            .font_family(crate::fonts::UI_MONO)
                             .text_size(px(11.))
                             .text_color(muted)
                             .child(m)
@@ -1084,7 +1084,7 @@ impl AppView {
                     .flex_shrink_0()
                     .max_w(gpui_kit::relative(0.4))
                     .truncate()
-                    .font_family("Cascadia Mono")
+                    .font_family(crate::fonts::UI_MONO)
                     .text_size(px(11.))
                     .text_color(muted)
                     .child(model)

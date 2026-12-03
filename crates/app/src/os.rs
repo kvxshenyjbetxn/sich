@@ -36,6 +36,7 @@ fn quiet(cmd: &mut Command) -> &mut Command {
 }
 
 /// The `explorer` argument that selects `path` in its folder: `/select,"C:\dir\file"`.
+#[cfg(windows)]
 pub(crate) fn explorer_select_arg(path: &Path) -> String {
     format!("/select,\"{}\"", path.to_string_lossy().replace('/', "\\"))
 }
@@ -80,7 +81,7 @@ pub fn reveal_in_file_manager(path: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

@@ -745,7 +745,7 @@ impl GitPanel {
                             .flex_shrink_0()
                             .text_color(theme.muted_foreground)
                             .text_size(px(11.))
-                            .font_family("Cascadia Mono")
+                            .font_family(crate::fonts::UI_MONO)
                             .child(commit.short.clone()),
                     )
                     .child(

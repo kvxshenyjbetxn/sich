@@ -260,7 +260,11 @@ impl Phone {
             .unwrap();
         let addr = EndpointAddr::from_parts(
             id.parse().expect("endpoint id"),
-            addrs.iter().map(|a| TransportAddr::Ip(a.parse().expect("socket addr"))),
+            addrs
+                .iter()
+                .map(|a| a.parse::<std::net::SocketAddr>().expect("socket addr"))
+                .filter(|a| a.ip().is_loopback())
+                .map(TransportAddr::Ip),
         );
         let conn = timeout(WAIT, endpoint.connect(addr, ALPN)).await.expect("connect timeout").expect("connect");
         let (send, recv) = conn.open_bi().await.unwrap();
@@ -601,10 +605,12 @@ async fn send_text_without_agent_is_raw_and_submits() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upload_saves_the_image_and_send_text_includes_its_path() {
     let h = Harness::start().await;
-    let term = h.interactive_shell().await;
+    // Wide terminal: the typed path is the full upload path (long in a macOS temp dir), and a
+    // shell wraps its echo at the terminal width, which would split the needle.
+    let term = if cfg!(windows) { h.interactive_shell().await } else { h.create_terminal("/bin/sh", &[], 500, 24).await };
     let (mut phone, _) = h.paired_phone("Uploader").await;
     phone.workspace_with(&term).await;
-    phone.subscribe(&term, 80, 24, false).await;
+    phone.subscribe(&term, 500, 24, false).await;
 
     phone.send(PhoneMsg::UploadImage { req_id: 1, file_name: "evil.exe".into(), data: b"MZ not an image".to_vec() }).await;
     let rejected = phone.until(|m| matches!(m, GatewayMsg::Uploaded { req_id: 1, .. }).then(|| m.clone())).await;

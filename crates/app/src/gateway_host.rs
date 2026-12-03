@@ -25,6 +25,7 @@ pub fn stable_exe(data_dir: &Path) -> PathBuf {
 }
 
 /// Stable path under the real (or `SICH_DATA_DIR`) data dir.
+#[cfg(windows)]
 pub fn stable_exe_path() -> Option<PathBuf> {
     sich_daemon::data_local_dir().map(|d| stable_exe(&d))
 }

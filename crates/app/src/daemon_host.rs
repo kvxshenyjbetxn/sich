@@ -87,6 +87,16 @@ fn should_relocate_gui(
     !launcher_env.is_some_and(|l| !same_path(l, current))
 }
 
+/// True when `exe` is the main executable of a macOS app bundle (`X.app/Contents/MacOS/<exe>`).
+fn in_app_bundle(exe: &Path) -> bool {
+    let Some(macos) = exe.parent() else { return false };
+    let Some(contents) = macos.parent() else { return false };
+    let Some(app) = contents.parent() else { return false };
+    macos.file_name().is_some_and(|n| n == "MacOS")
+        && contents.file_name().is_some_and(|n| n == "Contents")
+        && app.extension().is_some_and(|e| e == "app")
+}
+
 /// Arguments for the relocated copy: the original ones, unchanged.
 fn gui_spawn_args(args: &[String]) -> Vec<String> {
     args.to_vec()
@@ -110,6 +120,10 @@ pub fn relocate_gui(args: &[String]) -> bool {
     let Ok(current) = std::env::current_exe() else {
         return false;
     };
+    // A copy outside the .app bundle would lose the Dock identity and system notifications.
+    if cfg!(target_os = "macos") && in_app_bundle(&current) {
+        return false;
+    }
     let Some(data_dir) = sich_daemon::data_local_dir() else {
         return false;
     };
@@ -175,12 +189,21 @@ pub(crate) fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
 }
 
 /// Bundled ConPTY files that must sit next to the relocated exe (see ARCHITECTURE.md).
+#[cfg(windows)]
 const CONPTY_FILES: [&str; 2] = ["conpty.dll", "OpenConsole.exe"];
 
 fn relocate(source: &Path, root: &Path, build_id: &str) -> io::Result<PathBuf> {
     let target = executable(root, build_id);
     let result = publish(source, &target);
-    // Best effort: without the files Sich falls back to the system ConPTY.
+    #[cfg(windows)]
+    copy_conpty_files(source, &target);
+    result?;
+    Ok(target)
+}
+
+/// Best effort: without the files Sich falls back to the system ConPTY.
+#[cfg(windows)]
+fn copy_conpty_files(source: &Path, target: &Path) {
     let (from, to) = (source.parent(), target.parent());
     if let (Some(from), Some(to)) = (from, to) {
         for name in CONPTY_FILES {
@@ -194,8 +217,6 @@ fn relocate(source: &Path, root: &Path, build_id: &str) -> io::Result<PathBuf> {
             }
         }
     }
-    result?;
-    Ok(target)
 }
 
 /// Atomically publishes `source` as `target`, reusing `target` when it already has the same bytes.
@@ -358,6 +379,18 @@ mod tests {
     }
 
     #[test]
+    fn detects_app_bundle_executables() {
+        assert!(in_app_bundle(Path::new("/Applications/Sich.app/Contents/MacOS/sich")));
+        assert!(in_app_bundle(Path::new("/X/Y Z/Sich.app/Contents/MacOS/sich")));
+        assert!(!in_app_bundle(Path::new("/repo/target/release/sich")));
+        assert!(!in_app_bundle(Path::new("/Applications/Sich.app/Contents/Resources/sich")));
+        assert!(!in_app_bundle(Path::new("/Applications/Sich.app/sich")));
+        assert!(!in_app_bundle(Path::new("/Applications/Sich/Contents/MacOS/sich")));
+        assert!(!in_app_bundle(Path::new("sich")));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn conpty_files_are_copied_when_present_and_skipped_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let src_dir = dir.path().join("src");

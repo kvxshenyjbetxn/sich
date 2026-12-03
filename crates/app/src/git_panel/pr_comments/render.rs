@@ -294,7 +294,7 @@ impl PrComments {
                     .min_w_0()
                     .truncate()
                     .text_size(px(11.))
-                    .font_family("Cascadia Mono")
+                    .font_family(crate::fonts::UI_MONO)
                     .text_color(theme.muted_foreground)
                     .child(location),
             )

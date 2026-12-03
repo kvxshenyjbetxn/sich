@@ -20,6 +20,17 @@ pub fn default_shell() -> String {
     }
 }
 
+/// Arguments for a terminal's shell. macOS: the default shell (no explicit `req.shell`) with no
+/// explicit args starts as a login shell (`-l`), like Terminal.app/iTerm, so `~/.zprofile` runs.
+/// Everything else is passed through unchanged.
+pub fn default_shell_args(is_default: bool, explicit_args: &[String]) -> Vec<String> {
+    if cfg!(target_os = "macos") && is_default && explicit_args.is_empty() {
+        vec!["-l".to_string()]
+    } else {
+        explicit_args.to_vec()
+    }
+}
+
 /// Display name of a shell program (file stem).
 pub fn shell_title(shell: &str) -> String {
     std::path::Path::new(shell)
@@ -27,4 +38,19 @@ pub fn shell_title(shell: &str) -> String {
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| shell.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_flag_only_for_default_shell_without_args_on_macos() {
+        let expected: Vec<String> = if cfg!(target_os = "macos") { vec!["-l".into()] } else { vec![] };
+        assert_eq!(default_shell_args(true, &[]), expected);
+        assert!(default_shell_args(false, &[]).is_empty());
+        let args = vec!["-c".to_string(), "ls".to_string()];
+        assert_eq!(default_shell_args(true, &args), args);
+        assert_eq!(default_shell_args(false, &args), args);
+    }
 }

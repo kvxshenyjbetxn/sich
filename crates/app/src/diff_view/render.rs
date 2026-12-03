@@ -22,7 +22,7 @@ pub(super) const GUTTER_W: f32 = 60.;
 const MARKER_W: f32 = 18.;
 const CODE_PAD: f32 = 4.;
 const BAR_H: f32 = 10.;
-pub(super) const FONT: &str = "Cascadia Mono";
+pub(super) const FONT: &str = crate::fonts::UI_MONO;
 pub(super) const FONT_SIZE: f32 = 12.5;
 
 impl Render for DiffView {

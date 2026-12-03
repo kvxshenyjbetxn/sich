@@ -17,7 +17,7 @@ use crate::model_probe;
 use crate::hub::{ConnHandle, ConnId, Hub};
 use crate::osc::{OscEvent, OscScanner};
 use crate::ring::{DEFAULT_CAPACITY, RingBuffer};
-use crate::shell::{default_shell, shell_title};
+use crate::shell::{default_shell, default_shell_args, shell_title};
 
 pub struct SpawnRequest {
     pub cwd: Option<PathBuf>,
@@ -67,7 +67,9 @@ impl Terminal {
         socket_name: &str,
     ) -> anyhow::Result<Arc<Terminal>> {
         let (cols, rows) = (req.cols.max(1), req.rows.max(1));
-        let shell = req.shell.filter(|s| !s.is_empty()).unwrap_or_else(default_shell);
+        let explicit_shell = req.shell.filter(|s| !s.is_empty());
+        let args = default_shell_args(explicit_shell.is_none(), &req.args);
+        let shell = explicit_shell.unwrap_or_else(default_shell);
         let cwd = req
             .cwd
             .filter(|p| p.is_dir())
@@ -78,7 +80,7 @@ impl Terminal {
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .context("open pty")?;
         let mut cmd = CommandBuilder::new(&shell);
-        cmd.args(&req.args);
+        cmd.args(&args);
         cmd.cwd(&cwd);
         cmd.env_clear();
         for (k, v) in crate::env::terminal_env(id, socket_name) {

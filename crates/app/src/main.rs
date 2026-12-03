@@ -4,6 +4,7 @@ mod agent_badge;
 mod agent_history;
 mod agent_hooks;
 mod agents_panel;
+mod app_menu;
 mod app_view;
 mod assets;
 mod claude_ctx;
@@ -23,6 +24,7 @@ mod diff_view;
 mod element;
 mod file_doc;
 mod file_view;
+mod fonts;
 mod gateway_host;
 mod paste_image;
 mod phone_cli;
@@ -39,6 +41,7 @@ mod groups;
 mod i18n;
 mod input;
 mod links;
+mod login_env;
 mod path_links;
 mod notes_store;
 mod notifications;
@@ -138,6 +141,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 fn run_ui(socket: String, force_takeover: bool) -> anyhow::Result<()> {
+    // macOS Finder/Dock launch: import the login-shell env while still single-threaded (before
+    // any thread, the tokio runtime or the daemon). Logged after tracing is initialised below.
+    let login_env_warning = login_env::import_if_needed();
     win_shutdown::install();
     // Pasted clipboard images are temporary: drop old ones in the background.
     std::thread::spawn(|| {
@@ -150,6 +156,9 @@ fn run_ui(socket: String, force_takeover: bool) -> anyhow::Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .try_init();
+    if let Some(w) = login_env_warning {
+        tracing::warn!("{w}");
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -168,10 +177,22 @@ fn run_ui(socket: String, force_takeover: bool) -> anyhow::Result<()> {
     }
     let session = Session::load();
 
-    gpui_kit::application().with_assets(crate::assets::AppAssets).run(move |cx| {
+    let application = gpui_kit::application().with_assets(crate::assets::AppAssets);
+    // Dock icon click while the window is hidden brings it back.
+    #[cfg(target_os = "macos")]
+    {
+        let tx = events_tx.clone();
+        application.on_reopen(move |_| {
+            let _ = tx.unbounded_send(UiEvent::Show);
+        });
+    }
+    let menu_tx = events_tx.clone();
+    application.run(move |cx| {
         gpui_kit::init(cx);
+        app_menu::init(menu_tx, cx);
         term_settings::init(cx);
         settings::init(cx);
+        app_menu::install(settings::language(cx), cx);
         theme::apply(cx);
         agent_hooks::startup(cx);
         codex_hooks::startup(cx);

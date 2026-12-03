@@ -3,6 +3,8 @@
 //! receives `WM_QUERYENDSESSION` / `WM_ENDSESSION` and freezes session saving. Off Windows this
 //! is a no-op. The decision logic is pure and unit-tested.
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
