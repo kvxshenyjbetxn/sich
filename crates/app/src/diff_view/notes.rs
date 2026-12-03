@@ -205,7 +205,7 @@ impl DiffView {
         let state = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 3)
-                .placeholder(tr(lang, Tr::NotesPlaceholder))
+                .placeholder(crate::shortcuts::hint(tr(lang, Tr::NotesPlaceholder)))
                 .default_value(body)
         });
         let subscription = cx.subscribe_in(&state, window, |view, _, event, window, cx| {
@@ -463,7 +463,7 @@ pub(super) fn composer_box(
             }
         })
         .child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(badge_text(lang, span)))
-        .child(Textarea::new(state).small().aria_label(tr(lang, Tr::NotesPlaceholder)))
+        .child(Textarea::new(state).small().aria_label(crate::shortcuts::hint(tr(lang, Tr::NotesPlaceholder))))
         .child(
             h_flex()
                 .gap_1()

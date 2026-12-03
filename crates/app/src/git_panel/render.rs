@@ -122,7 +122,7 @@ impl GitPanel {
                     .child(
                         Textarea::new(&input)
                             .small()
-                            .aria_label(tr(lang, Tr::GitCommitMessage)),
+                            .aria_label(crate::shortcuts::hint(tr(lang, Tr::GitCommitMessage))),
                     )
                     .child(commit_button),
             )

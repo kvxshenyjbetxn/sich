@@ -212,7 +212,7 @@ impl PrComments {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
-                .placeholder(tr(lang, Tr::CommentsPlaceholder))
+                .placeholder(crate::shortcuts::hint(tr(lang, Tr::CommentsPlaceholder)))
                 .default_value(value)
         });
         let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {

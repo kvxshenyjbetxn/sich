@@ -1683,14 +1683,16 @@ impl AppView {
             return;
         }
         let m = ks.modifiers;
-        if !m.control || m.alt || m.platform {
+        let app = crate::shortcuts::app_chord(&m, crate::shortcuts::IS_MAC);
+        let cycle = crate::shortcuts::cycle_chord(&m);
+        if !app && !cycle {
             return;
         }
         match ks.key.as_str() {
-            "t" if m.shift => self.new_terminal_here(cx),
-            "g" if m.shift => self.toggle_right_panel(window, cx),
-            "," if !m.shift => settings_dialog::open(cx.entity(), window, cx),
-            "tab" => self.cycle(if m.shift { -1 } else { 1 }, window, cx),
+            "t" if app && m.shift => self.new_terminal_here(cx),
+            "g" if app && m.shift => self.toggle_right_panel(window, cx),
+            "," if app && !m.shift => settings_dialog::open(cx.entity(), window, cx),
+            "tab" if cycle => self.cycle(if m.shift { -1 } else { 1 }, window, cx),
             _ => return,
         }
         cx.stop_propagation();

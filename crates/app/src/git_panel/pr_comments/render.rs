@@ -531,7 +531,7 @@ impl PrComments {
         let sending = editor.sending;
         v_flex()
             .gap_1()
-            .child(Textarea::new(&editor.state).small().aria_label(tr(lang, Tr::CommentsPlaceholder)))
+            .child(Textarea::new(&editor.state).small().aria_label(crate::shortcuts::hint(tr(lang, Tr::CommentsPlaceholder))))
             .child(
                 h_flex()
                     .gap_1()

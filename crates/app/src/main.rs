@@ -40,6 +40,7 @@ mod group_dialogs;
 mod groups;
 mod i18n;
 mod input;
+mod shortcuts;
 mod links;
 mod login_env;
 mod path_links;

@@ -28,6 +28,9 @@ use crate::input::{Route, route_keystroke};
 use crate::links::{Link, LinkTarget};
 use crate::path_links::{self, PathKind, ResolveCache};
 use crate::paste_image;
+use crate::shortcuts::{self, ClipKey, TermKey};
+#[cfg(test)]
+use crate::shortcuts::clipboard_key;
 use crate::term_settings;
 use crate::win_caret::Caret;
 
@@ -127,7 +130,9 @@ impl TerminalView {
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
         let m = ks.modifiers;
-        if m.platform {
+        let has_selection = self.session.selection_text().is_some();
+        let action = shortcuts::terminal_key(&ks.key, &m, has_selection, shortcuts::IS_MAC);
+        if action == TermKey::Ignore {
             return;
         }
         // Plain text is left unhandled: Windows then posts WM_CHAR, which reaches our input
@@ -140,35 +145,25 @@ impl TerminalView {
         // Orchestration must not type a pointer into a terminal the user is typing in.
         crate::orch_watch::note_user_input(self.term_id);
 
-        if m.control && !m.alt {
-            let zoom = match ks.key.as_str() {
-                "=" | "+" | "plus" | "add" => Some(Some(1.0)),
-                "-" | "minus" | "subtract" => Some(Some(-1.0)),
-                "0" if !m.shift => Some(None),
-                _ => None,
-            };
-            if let Some(delta) = zoom {
+        match action {
+            TermKey::Zoom(delta) => {
                 term_settings::zoom(delta, cx);
                 return;
             }
-        }
-
-        let has_selection = session.selection_text().is_some();
-        match clipboard_key(&ks.key, m.control, m.shift, m.alt, has_selection) {
-            Some(ClipKey::Paste) => {
+            TermKey::Clip(ClipKey::Paste) => {
                 Self::paste_clipboard(&session, self.agent, cx);
                 cx.notify();
                 return;
             }
-            Some(ClipKey::Copy) => {
+            TermKey::Clip(ClipKey::Copy) => {
                 Self::copy_selection(&session, cx);
-                // Plain Ctrl+C consumed a selection: deselect like Windows Terminal.
+                // Plain Ctrl+C / Cmd+C consumed a selection: deselect like Windows Terminal.
                 if !m.shift && ks.key == "c" && session.clear_selection() {
                     cx.notify();
                 }
                 return;
             }
-            None => {}
+            TermKey::Pty | TermKey::Ignore => {}
         }
 
         let mods = KeyMods { ctrl: m.control, alt: m.alt, shift: m.shift };
@@ -895,30 +890,6 @@ fn prompt_paste_text(text: &str, bracketed: bool) -> String {
         text.to_owned()
     } else {
         text.split(['\r', '\n']).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
-    }
-}
-
-/// Clipboard action a terminal key maps to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClipKey {
-    Copy,
-    Paste,
-}
-
-/// Maps a keystroke to a clipboard action (None: goes to the PTY). Alt combos (AltGr is
-/// ctrl+alt on Windows) are never caught. Plain Ctrl+C copies only with a selection, so
-/// without one it stays the interrupt (0x03).
-fn clipboard_key(key: &str, ctrl: bool, shift: bool, alt: bool, has_selection: bool) -> Option<ClipKey> {
-    if alt {
-        return None;
-    }
-    match (key, ctrl, shift) {
-        ("v", true, _) => Some(ClipKey::Paste),
-        ("c", true, true) => Some(ClipKey::Copy),
-        ("c", true, false) if has_selection => Some(ClipKey::Copy),
-        ("insert", true, false) => Some(ClipKey::Copy),
-        ("insert", false, true) => Some(ClipKey::Paste),
-        _ => None,
     }
 }
 

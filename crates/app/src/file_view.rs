@@ -575,7 +575,7 @@ impl Render for FileView {
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|view, ev: &KeyDownEvent, window, cx| {
                 let m = ev.keystroke.modifiers;
-                if ev.keystroke.key.eq_ignore_ascii_case("s") && (m.control || m.platform) && !m.alt && !m.shift {
+                if ev.keystroke.key.eq_ignore_ascii_case("s") && crate::shortcuts::app_chord(&m, crate::shortcuts::IS_MAC) && !m.shift {
                     view.save(cx);
                     cx.stop_propagation();
                     window.prevent_default();

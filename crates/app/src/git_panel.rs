@@ -711,7 +711,7 @@ impl GitPanel {
             if input.language != lang {
                 input.language = lang;
                 input.state.update(cx, |state, cx| {
-                    state.set_placeholder(tr(lang, Tr::GitCommitMessage), window, cx);
+                    state.set_placeholder(crate::shortcuts::hint(tr(lang, Tr::GitCommitMessage)), window, cx);
                 });
             }
             return Some(input.state.clone());
@@ -721,7 +721,7 @@ impl GitPanel {
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(3, 8)
-                .placeholder(tr(lang, Tr::GitCommitMessage))
+                .placeholder(crate::shortcuts::hint(tr(lang, Tr::GitCommitMessage)))
                 .default_value(draft)
         });
         let subscription = cx.subscribe_in(
