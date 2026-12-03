@@ -25,6 +25,24 @@ Sich is a terminal shell for AI agents. It is not an agent harness. The user run
   - never write keys the installed version doesn't support;
   - make it removable through a setting.
 
+## Cross-platform: Windows + macOS — MANDATORY
+
+Sich ships for Windows and macOS. Development happens on Windows, where macOS code is not compiled, so every change must be checked for both platforms by reasoning and by tests.
+
+- Every feature must work on both platforms, or degrade cleanly with an explicit `cfg` stub. A silent no-op is not acceptable where the feature matters.
+- Keep platform decisions in pure functions that take the platform as a parameter (e.g. `mac: bool`, see `shortcuts.rs`, `notify::platform_supported`). Call them with `cfg!(target_os = "macos")`, so both branches are unit-tested on Windows. Keep `#[cfg(target_os = "macos")]` blocks tiny.
+- For macOS-only API calls, verify every name and signature against the crate sources in `~/.cargo/registry` (e.g. `gpui-pre-macos`), because Windows can't compile them.
+- Watch the usual traps:
+  - Shortcuts: Cmd on macOS, Ctrl elsewhere. On macOS Ctrl goes to the PTY. Use the `shortcuts` helpers.
+  - Paths, `.exe`, and shells/commands (`cmd`, `powershell` vs `sh`).
+  - Unix socket files vs named pipes.
+  - Process detaching (`setsid`) vs `DETACHED_PROCESS`.
+  - Fonts (`fonts.rs`), notifications (`sys_notify`), tray/menu bar.
+  - A Finder launch has a minimal env (`login_env`).
+  - Running inside a `.app` bundle vs a bare binary.
+- Don't gate a test with `cfg(windows)` unless it really tests Windows-only behavior.
+- In the report, say what was not verified on macOS, so the user can check it on their Mac.
+
 ## Testing — MANDATORY
 
 The app will grow a lot of features. Tests are what keep old features from breaking. These rules apply to the main model AND every subagent (coders included).
