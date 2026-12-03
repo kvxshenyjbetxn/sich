@@ -88,7 +88,7 @@ fn should_relocate_gui(
 }
 
 /// True when `exe` is the main executable of a macOS app bundle (`X.app/Contents/MacOS/<exe>`).
-fn in_app_bundle(exe: &Path) -> bool {
+pub(crate) fn in_app_bundle(exe: &Path) -> bool {
     let Some(macos) = exe.parent() else { return false };
     let Some(contents) = macos.parent() else { return false };
     let Some(app) = contents.parent() else { return false };

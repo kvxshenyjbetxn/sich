@@ -3,7 +3,6 @@
 
 use futures::channel::mpsc::UnboundedSender;
 use sich_proto::{AgentState, TerminalInfo};
-#[cfg(windows)]
 use sich_proto::TermId;
 
 use crate::i18n::{Language, Tr, tr};
@@ -13,7 +12,6 @@ use crate::i18n::{Language, Tr, tr};
 pub enum UiEvent {
     /// Bring the window to the front.
     Show,
-    #[cfg(windows)]
     FocusTerminal(TermId),
     Takeover,
     Restart,

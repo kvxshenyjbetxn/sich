@@ -56,7 +56,7 @@ use crate::workspace::{
 use crate::workspace_tabs::{WorkspaceTab, WorkspaceTabs};
 use crate::win_flash;
 use crate::win_show;
-use crate::win_toast;
+use crate::sys_notify;
 use crate::worktree_dialogs;
 
 /// How often the sidebar is repainted while agents are present, to refresh relative times.
@@ -601,6 +601,9 @@ impl AppView {
         })
         .detach();
 
+        if notify::supported_here() {
+            sys_notify::install_click_handler(cx, self.events_tx.clone());
+        }
         if let Some(mut rx) = self.events_rx.take() {
             cx.spawn_in(window, async move |this, cx| {
                 while let Some(ev) = rx.next().await {
@@ -651,12 +654,12 @@ impl AppView {
             // The first snapshot of a terminal only seeds its state.
             if let Some(prev) = self.attention.insert(id, now) {
                 flash |= !self.window_active && should_flash(prev, now);
-                if cfg!(windows)
+                if notify::supported_here()
                     && let Some(kind) = notify::notify_kind(prev, now)
                     && notify::should_notify(kind, prefs, window_active, ws_ids.contains(&id))
                     && self.toast_cooldown.allow(id, instant)
                 {
-                    self.notify_agent(kind, &t.info, prefs);
+                    self.notify_agent(kind, &t.info, prefs, cx);
                     self.unseen_toasts.insert(id);
                 }
             }
@@ -671,7 +674,7 @@ impl AppView {
                 }
             }
             if clear_toast {
-                win_toast::remove(id);
+                sys_notify::remove(cx, id);
             }
         }
         let alive: HashSet<TermId> = infos.iter().map(|t| t.id).collect();
@@ -687,23 +690,31 @@ impl AppView {
             if let Some(hwnd) = self.hwnd {
                 win_flash::flash(hwnd);
             }
+            // macOS: bounce the dock icon (no Window here, and this update already holds it).
+            #[cfg(target_os = "macos")]
+            cx.defer(|cx| {
+                for handle in cx.windows() {
+                    let _ = handle.update(cx, |_, window, _| window.request_attention());
+                }
+            });
         }
     }
 
-    fn notify_agent(&self, kind: NotifyKind, info: &TerminalInfo, prefs: &settings::AppSettings) {
+    fn notify_agent(&self, kind: NotifyKind, info: &TerminalInfo, prefs: &settings::AppSettings, cx: &gpui_kit::App) {
         let project = notify::project_label(info, &self.projects);
         let (title, body) = notify::toast_text(kind, info, &project, prefs.language);
-        let xml = notify::toast_xml(&title, &body, !prefs.notify_sound);
-        win_toast::show(&xml, Some(info.id), self.events_tx.clone());
+        sys_notify::show(cx, &title, &body, !prefs.notify_sound, Some(info.id), &self.events_tx);
     }
 
-    pub(crate) fn test_notification(&self, prefs: &settings::AppSettings) {
-        let xml = notify::toast_xml(
+    pub(crate) fn test_notification(&self, prefs: &settings::AppSettings, cx: &gpui_kit::App) {
+        sys_notify::show(
+            cx,
             tr(prefs.language, Tr::TestNotification),
             tr(prefs.language, Tr::TestNotificationBody),
             !prefs.notify_sound,
+            None,
+            &self.events_tx,
         );
-        win_toast::show(&xml, None, self.events_tx.clone());
     }
 
     // ---- tray, quit ------------------------------------------------------------------------
@@ -711,7 +722,6 @@ impl AppView {
     fn on_ui_event(&mut self, ev: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             UiEvent::Show => self.show_window(cx),
-            #[cfg(windows)]
             UiEvent::FocusTerminal(id) => {
                 let snap = self.client.snapshot();
                 if let Some(entry) = snap.terminals.iter().find(|entry| entry.info.id == id) {

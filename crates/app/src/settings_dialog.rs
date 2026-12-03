@@ -50,7 +50,7 @@ pub fn open(app: Entity<AppView>, window: &mut Window, cx: &mut App) {
                     .child(section(tr(lang, Tr::WorktreeLocation), worktree_location_picker(lang, cx), cx))
                     .child(section(tr(lang, Tr::AgentsSection), agents_section(lang, cx), cx))
                     .child(section(tr(lang, Tr::Phone), phone_settings::section(lang, cx), cx))
-                    .children(cfg!(windows).then(|| {
+                    .children(crate::notify::supported_here().then(|| {
                         section(tr(lang, Tr::Notifications), notification_controls(lang, app.clone(), &prefs), cx)
                     }))
                     .child(
@@ -186,7 +186,7 @@ fn notification_controls(lang: Language, app: Entity<AppView>, prefs: &settings:
             Button::new("test-notification")
                 .xsmall()
                 .label(tr(lang, Tr::TestNotification))
-                .on_click(move |_, _, cx| app.read(cx).test_notification(&settings::get(cx))),
+                .on_click(move |_, _, cx| app.read(cx).test_notification(&settings::get(cx), cx)),
         )
 }
 

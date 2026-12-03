@@ -75,6 +75,7 @@ mod update_status;
 mod updater;
 mod usage_bar;
 mod view;
+mod sys_notify;
 mod win_caret;
 mod win_flash;
 mod win_show;

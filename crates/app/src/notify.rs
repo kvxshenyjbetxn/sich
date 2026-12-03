@@ -177,8 +177,34 @@ pub fn toast_xml(title: &str, body: &str, silent: bool) -> String {
     )
 }
 
+/// Whether system notifications work here: Windows toasts, or macOS from a real `.app` bundle
+/// (UNUserNotificationCenter aborts the process for a bare binary).
+pub fn platform_supported(is_windows: bool, is_macos: bool, in_bundle: bool) -> bool {
+    is_windows || (is_macos && in_bundle)
+}
+
+/// [`platform_supported`] for the running build.
+pub fn supported_here() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let in_bundle = std::env::current_exe().is_ok_and(|exe| crate::daemon_host::in_app_bundle(&exe));
+        platform_supported(cfg!(windows), cfg!(target_os = "macos"), in_bundle)
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_support_table() {
+        use super::platform_supported as p;
+        assert!(p(true, false, false));
+        assert!(p(true, false, true));
+        assert!(p(false, true, true));
+        assert!(!p(false, true, false));
+        assert!(!p(false, false, false));
+        assert!(!p(false, false, true));
+    }
+
     use super::*;
     use sich_proto::{AgentStatus, SubagentStatus, WorktreeInfo};
 
