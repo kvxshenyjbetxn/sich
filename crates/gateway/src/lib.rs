@@ -21,7 +21,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use interprocess::local_socket::ListenerOptions;
 use iroh::endpoint::{BindOpts, QuicTransportConfig, presets};
 use iroh::{Endpoint, SecretKey};
 use tokio_util::sync::CancellationToken;
@@ -177,7 +176,7 @@ pub async fn run(opts: Opts) -> anyhow::Result<()> {
         anyhow::ensure!(wait_gone(&opts.base).await, "the running gateway did not stop within {} s", TAKEOVER_WAIT.as_secs());
     }
     let pipe = control::pipe_name(&opts.base);
-    let listener = match ListenerOptions::new().name(control::to_name(&pipe)?).create_tokio() {
+    let listener = match control::to_name(&pipe).and_then(|_| sich_daemon::bind_tokio(&pipe)) {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             anyhow::bail!("another gateway is already running (control pipe `{pipe}` is in use)")

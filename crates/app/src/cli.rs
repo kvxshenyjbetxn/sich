@@ -223,6 +223,18 @@ fn spawn_detached_args(exe: &std::path::Path, args: &[&str], base: Option<&str>)
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: setsid is async-signal-safe. It detaches from the launching terminal so that
+        // closing it does not SIGHUP the daemon; EPERM (already a group leader) is harmless.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
     cmd.spawn().with_context(|| format!("spawn {} {arg}", exe.display()))?;
     Ok(())
 }

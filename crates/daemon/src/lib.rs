@@ -23,11 +23,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use interprocess::local_socket::ListenerOptions;
 use interprocess::local_socket::traits::tokio::Listener as _;
 
 pub use interprocess::local_socket::tokio::Stream as ClientStream;
-pub use ipc::{DEFAULT_SOCKET_NAME, connect, socket_name_from_env};
+pub use ipc::{DEFAULT_SOCKET_NAME, bind_tokio, connect, socket_name_from_env};
 pub use ring::RingBuffer;
 
 /// Base directory for the daemon executable copies and logs.
@@ -78,8 +77,8 @@ pub async fn run_generation(base: &str, build_id: &str) -> anyhow::Result<()> {
 }
 
 async fn serve(socket_name: &str, build_id: &str, registered: bool) -> anyhow::Result<()> {
-    let name = ipc::to_name(socket_name).context("invalid socket name")?;
-    let listener = match ListenerOptions::new().name(name).create_tokio() {
+    ipc::to_name(socket_name).context("invalid socket name")?;
+    let listener = match ipc::bind_tokio(socket_name) {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
             anyhow::bail!("another daemon is already running (socket `{socket_name}` is in use)")

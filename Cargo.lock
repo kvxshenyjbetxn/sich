@@ -7296,6 +7296,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "interprocess",
+ "libc",
  "parking_lot",
  "qrcode",
  "raw-window-handle",

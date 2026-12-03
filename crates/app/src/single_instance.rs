@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
 use interprocess::local_socket::{
-    GenericFilePath, GenericNamespaced, ListenerOptions, Name,
+    GenericFilePath, GenericNamespaced, Name,
 };
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::time::{Instant, sleep, timeout};
@@ -128,7 +128,7 @@ pub async fn acquire(daemon_socket: &str, build: &str, force: bool) -> Acquire {
                 }
             }
         } else {
-            match ListenerOptions::new().name(name.borrow()).create_tokio() {
+            match sich_daemon::bind_tokio(&socket) {
                 Ok(listener) => return Acquire::Primary(listener),
                 Err(err) if err.kind() == io::ErrorKind::AddrInUse => {},
                 Err(err) if !takeover_requested => {
