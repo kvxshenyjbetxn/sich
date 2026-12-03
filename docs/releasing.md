@@ -29,7 +29,7 @@ Workflow `.github/workflows/release.yml` (`workflow_dispatch`, inputs `bump`, `v
   than current, tag `v<ver>` free on origin) and records the `master` commit SHA.
 - `windows`: applies the version (`scripts/set-version.ps1`), `cargo check`, `cargo test`,
   `cargo build --release` with `SICH_RELEASE=1`, `scripts/package-windows.ps1`.
-- `macos` (macos-14, arm64): applies the version, `cargo test`, imports the signing certificate,
+- `macos` (macos-latest, arm64): applies the version, `cargo test`, imports the signing certificate,
   `scripts/bundle-macos.sh --zip` with `SICH_RELEASE=1`.
 - `publish` (skipped on dry run): fails if `master` moved since `prepare`; commits `release v<ver>`
   (`Cargo.toml` + `Cargo.lock`) as `github-actions[bot]`, tags, pushes master and the tag, creates the
