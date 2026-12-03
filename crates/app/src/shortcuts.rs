@@ -13,6 +13,12 @@ pub fn primary(m: &Modifiers, mac: bool) -> bool {
     if mac { m.platform && !m.control } else { m.control && !m.platform }
 }
 
+/// Modifier for link clicks/hover and wheel zoom in a terminal: Cmd on mac (Ctrl+click is a
+/// right click there), Ctrl elsewhere.
+pub fn link_mod(m: &Modifiers, mac: bool) -> bool {
+    if mac { m.platform } else { m.control }
+}
+
 /// An app-level shortcut chord: the primary modifier without Alt (AltGr is ctrl+alt on Windows).
 pub fn app_chord(m: &Modifiers, mac: bool) -> bool {
     primary(m, mac) && !m.alt
@@ -133,6 +139,16 @@ pub fn hint(text: &str) -> String {
 mod tests {
     use super::*;
     use ClipKey::{Copy, Paste};
+
+    #[test]
+    fn link_modifier_is_cmd_on_mac_and_ctrl_elsewhere() {
+        assert!(link_mod(&cmd(), true));
+        assert!(!link_mod(&ctrl(), true));
+        assert!(link_mod(&ctrl(), false));
+        assert!(!link_mod(&cmd(), false));
+        assert!(!link_mod(&Modifiers::default(), true));
+        assert!(!link_mod(&Modifiers::default(), false));
+    }
 
     fn ctrl() -> Modifiers {
         Modifiers { control: true, ..Default::default() }

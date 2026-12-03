@@ -389,7 +389,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let link = if ev.modifiers.control {
+        let link = if shortcuts::link_mod(&ev.modifiers, shortcuts::IS_MAC) {
             self.link_at_pos(&self.session, window.mouse_position())
         } else {
             None
@@ -469,7 +469,7 @@ impl TerminalView {
             return;
         }
         let session = self.session.clone();
-        let link = if ev.modifiers.control { self.link_at_pos(&session, ev.position) } else { None };
+        let link = if shortcuts::link_mod(&ev.modifiers, shortcuts::IS_MAC) { self.link_at_pos(&session, ev.position) } else { None };
         let over_link = link.is_some();
         self.set_hover_link(link, cx);
         if over_link {
@@ -491,7 +491,7 @@ impl TerminalView {
     fn on_left_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         let session = self.session.clone();
-        if ev.modifiers.control {
+        if shortcuts::link_mod(&ev.modifiers, shortcuts::IS_MAC) {
             if let Some(link) = self.link_at_pos(&session, ev.position) {
                 match link.target {
                     LinkTarget::Url(url) => cx.open_url(&url),
@@ -573,7 +573,7 @@ impl TerminalView {
 
     fn on_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let session = self.session.clone();
-        if ev.modifiers.control {
+        if shortcuts::link_mod(&ev.modifiers, shortcuts::IS_MAC) {
             let dy = match ev.delta {
                 ScrollDelta::Lines(l) => l.y,
                 ScrollDelta::Pixels(p) => f32::from(p.y),
@@ -753,7 +753,7 @@ impl Render for TerminalView {
 
         let mods = window.modifiers();
         // Recompute so the hovered link follows scrolling and new output.
-        let link = if mods.control { self.link_at_pos(&session, window.mouse_position()) } else { None };
+        let link = if shortcuts::link_mod(&mods, shortcuts::IS_MAC) { self.link_at_pos(&session, window.mouse_position()) } else { None };
         self.hover_link = link.clone();
 
         let reporting = Self::reporting(&session, mods.shift);

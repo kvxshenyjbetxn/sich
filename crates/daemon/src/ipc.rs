@@ -29,6 +29,7 @@ pub async fn connect(name: &str) -> io::Result<Stream> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) enum StaleAction {
     /// A live server owns the socket (or we cannot tell): report `AddrInUse`.
     KeepInUse,
@@ -37,6 +38,7 @@ pub(crate) enum StaleAction {
 }
 
 /// Decides from the result of probing an existing socket file (`None` = connected).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn stale_socket_action(connect_err: Option<io::ErrorKind>) -> StaleAction {
     match connect_err {
         Some(io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound) => StaleAction::RemoveAndRetry,
