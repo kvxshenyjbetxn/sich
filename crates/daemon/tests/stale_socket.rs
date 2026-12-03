@@ -5,7 +5,7 @@
 use std::os::unix::net::UnixListener;
 use std::time::Duration;
 
-use interprocess::local_socket::GenericNamespaced;
+use interprocess::local_socket::{GenericNamespaced, NameType};
 use tokio::time::timeout;
 
 fn isolate_config(dir: &std::path::Path) {

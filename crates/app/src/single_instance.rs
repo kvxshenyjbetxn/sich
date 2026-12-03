@@ -5,11 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
-use interprocess::local_socket::{
-    GenericFilePath, GenericNamespaced, Name,
-};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::time::{Instant, sleep, timeout};
+
+use sich_daemon::to_name;
 
 use crate::tray::UiEvent;
 
@@ -58,14 +57,6 @@ fn decide<'a>(new: &'a str, existing: &str, force: bool) -> Line<'a> {
 
 fn ui_socket_name(daemon_socket: &str) -> String {
     format!("{daemon_socket}-ui")
-}
-
-fn to_name(name: &str) -> io::Result<Name<'static>> {
-    if GenericNamespaced::is_supported() {
-        name.to_string().to_ns_name::<GenericNamespaced>()
-    } else {
-        std::env::temp_dir().join(format!("{name}.sock")).to_fs_name::<GenericFilePath>()
-    }
 }
 
 pub enum Acquire {
@@ -257,5 +248,23 @@ mod tests {
         });
         assert!(matches!(acquire(&sock, "new", false).await, Acquire::AlreadyRunning));
         legacy.await.unwrap();
+    }
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[tokio::test]
+    async fn stale_ui_socket_file_does_not_block_startup() {
+        let sock = unique_socket();
+        let ui = ui_socket_name(&sock);
+        let path = sich_daemon::socket_file_path(&ui).expect("file socket");
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let started = Instant::now();
+        let result = acquire(&sock, "new", false).await;
+        let elapsed = started.elapsed();
+        let primary = matches!(result, Acquire::Primary(_));
+        drop(result);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+        let _ = std::fs::remove_file(&path);
+        assert!(primary, "expected Acquire::Primary");
+        assert!(elapsed < TAKEOVER_TIMEOUT / 2, "took {elapsed:?}");
     }
 }

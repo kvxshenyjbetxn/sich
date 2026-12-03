@@ -26,7 +26,7 @@ use anyhow::Context as _;
 use interprocess::local_socket::traits::tokio::Listener as _;
 
 pub use interprocess::local_socket::tokio::Stream as ClientStream;
-pub use ipc::{DEFAULT_SOCKET_NAME, bind_tokio, connect, socket_name_from_env};
+pub use ipc::{DEFAULT_SOCKET_NAME, bind_tokio, connect, socket_file_path, socket_name_from_env, to_name};
 pub use ring::RingBuffer;
 
 /// Base directory for the daemon executable copies and logs.
