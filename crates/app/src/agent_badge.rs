@@ -7,7 +7,7 @@ use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, Size, Sizable as _, Theme};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, App, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, App, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Transformation, div,
     percentage, px, rgb, svg,
 };
@@ -15,6 +15,7 @@ use sich_proto::{AgentKind, AgentState, AgentStatus, SubagentStatus};
 
 use crate::i18n::{self, Language, Tr, tr};
 use crate::settings;
+use crate::spin::Spin;
 use crate::theme;
 
 /// Badge box in pixels (layout slot; the badge icon itself is smaller than the 14px agent icon).
@@ -243,15 +244,14 @@ pub fn badge_element(
     let text = tooltip_text(lang, badge);
     let id: gpui_kit::ElementId = id.into();
     let icon = match badge.kind {
-        BadgeKind::Working => Icon::new(Ic::LoaderCircle)
-            .with_size(size)
-            .text_color(color)
-            .with_animation(
-                "agent-spin",
-                Animation::new(SPIN_PERIOD).repeat(),
-                |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
-            )
-            .into_any_element(),
+        BadgeKind::Working => Spin::new("agent-spin", SPIN_PERIOD, move |fraction| {
+            Icon::new(Ic::LoaderCircle)
+                .with_size(size)
+                .text_color(color)
+                .transform(Transformation::rotate(percentage(fraction)))
+                .into_any_element()
+        })
+        .into_any_element(),
         BadgeKind::Waiting => Icon::new(Ic::CircleAlert).with_size(size).text_color(color).into_any_element(),
         BadgeKind::Done => Icon::new(Ic::CircleCheck).with_size(size).text_color(color).into_any_element(),
         BadgeKind::Failed => Icon::new(Ic::CircleX).with_size(size).text_color(color).into_any_element(),
