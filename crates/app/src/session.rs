@@ -381,6 +381,12 @@ impl SavedWindow {
     }
 }
 
+/// What to save for the window: its live bounds when known and sane (not maximized), else the
+/// restore rect. On Windows the restore rect of a snapped window is its pre-snap position.
+pub fn windowed_to_save(live: Option<SavedWindow>, restore: Option<SavedWindow>) -> Option<SavedWindow> {
+    live.or(restore)
+}
+
 /// Folds a display UUID into the compact key stored in `SavedWindow::display`.
 pub fn display_key(uuid: u128) -> u64 {
     (uuid >> 64) as u64 ^ uuid as u64
@@ -1357,6 +1363,17 @@ mod tests {
         s.x = 9000.;
         let p = window_placement_on(Some(&s), &two, &keys);
         assert_eq!((p.origin, p.display), (None, None));
+    }
+
+    #[test]
+    fn snapped_window_saves_live_bounds_and_minimized_keeps_restore_rect() {
+        let restore = SavedWindow::from_bounds(-1297., 217., 1200., 760., false);
+        let snapped = SavedWindow::from_bounds(-1440., 123., 1440., 1256., false);
+        assert_eq!(windowed_to_save(snapped.clone(), restore.clone()), snapped);
+        // Minimized: Windows parks the window at -32000, which `from_bounds` rejects.
+        let parked = SavedWindow::from_bounds(-32000., -32000., 160., 28., false);
+        assert_eq!(windowed_to_save(parked, restore.clone()), restore);
+        assert_eq!(windowed_to_save(None, None), None);
     }
 
     #[test]

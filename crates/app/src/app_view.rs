@@ -2570,18 +2570,19 @@ async fn fetch_latest_now() -> anyhow::Result<Option<updater::Release>> {
 
 /// Window bounds for the session (logical pixels); `None` when they look bogus.
 fn saved_window_of(window: &Window, cx: &gpui_kit::gpui::App) -> Option<SavedWindow> {
-    let (bounds, maximized) = match window.window_bounds() {
-        WindowBounds::Windowed(b) => (b, false),
-        WindowBounds::Maximized(b) => (b, true),
-        WindowBounds::Fullscreen(b) => (b, false),
+    let (bounds, maximized, windowed) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false, true),
+        WindowBounds::Maximized(b) => (b, true, false),
+        WindowBounds::Fullscreen(b) => (b, false, false),
     };
-    SavedWindow::from_bounds(
-        f32::from(bounds.origin.x),
-        f32::from(bounds.origin.y),
-        f32::from(bounds.size.width),
-        f32::from(bounds.size.height),
-        maximized,
-    )
+    let to_saved = |b: gpui_kit::gpui::Bounds<gpui_kit::gpui::Pixels>, maximized| {
+        let (o, s) = (b.origin, b.size);
+        SavedWindow::from_bounds(f32::from(o.x), f32::from(o.y), f32::from(s.width), f32::from(s.height), maximized)
+    };
+    let restore = to_saved(bounds, maximized);
+    // A snapped window's restore rect is its pre-snap position: save where it really is.
+    let live = windowed.then(|| to_saved(window.bounds(), false)).flatten();
+    session::windowed_to_save(live, restore)
     .map(|w| SavedWindow {
         display: window.display(cx).and_then(|d| d.uuid().ok()).map(|u| session::display_key(u.as_u128())),
         ..w
