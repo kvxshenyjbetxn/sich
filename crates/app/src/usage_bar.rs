@@ -118,9 +118,52 @@ struct ClaudeUsage {
     reading: Option<Reading>,
     state: Option<StatuslineState>,
     failed: bool,
+    /// Shell the statusLine command was written for at the last reconcile (`None`: not Windows).
+    git_bash: Option<bool>,
+}
+
+/// Latest Claude statusLine status text key, published for the settings dialog.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ClaudeStatusText(pub(crate) Option<Tr>);
+
+impl gpui_kit::Global for ClaudeStatusText {}
+
+pub(crate) fn claude_status_text(cx: &App) -> Option<Tr> {
+    cx.try_global::<ClaudeStatusText>().and_then(|text| text.0)
+}
+
+/// Whether the Claude statusLine must be reconciled now.
+fn should_reconcile(options_changed: bool, settings_changed: bool, shell_changed: bool, force: bool) -> bool {
+    options_changed || settings_changed || shell_changed || force
+}
+
+/// Settings-dialog status line for the Claude statusLine. `None` shows nothing.
+pub(crate) fn statusline_status(
+    state: Option<StatuslineState>,
+    failed: bool,
+    git_bash: Option<bool>,
+) -> Option<Tr> {
+    if failed {
+        return Some(Tr::ClaudeSlFailed);
+    }
+    match state? {
+        StatuslineState::Installed => Some(match git_bash {
+            Some(true) => Tr::ClaudeSlInstalledGitBash,
+            Some(false) => Tr::ClaudeSlInstalledPowerShell,
+            None => Tr::ClaudeSlInstalled,
+        }),
+        StatuslineState::Unavailable => Some(Tr::ClaudeSlUnavailable),
+        StatuslineState::NeedsWrap => Some(Tr::ClaudeSlNeedsWrap),
+        StatuslineState::UserEdited => Some(Tr::ClaudeSlEdited),
+        StatuslineState::Off => None,
+    }
 }
 
 struct ClaudeWatch {
+    /// Last seen force-recheck request counter.
+    forced: u64,
+    /// Last detected shell (outer `None`: not detected yet).
+    shell: Option<Option<bool>>,
     path: Option<PathBuf>,
     config: Option<PathBuf>,
     exe: Option<PathBuf>,
@@ -136,6 +179,8 @@ impl ClaudeWatch {
     fn new() -> Self {
         let can_install = std::env::var_os("SICH_NO_HOOK_INSTALL").is_none();
         Self {
+            forced: 0,
+            shell: None,
             path: usage::config_file(SNAPSHOT_FILE),
             config: can_install.then(claude_install::default_claude_config_dir).flatten(),
             exe: can_install.then(crate::daemon_host::launcher_exe).flatten(),
@@ -148,17 +193,23 @@ impl ClaudeWatch {
         }
     }
 
-    fn check(&mut self, options: Options) -> ClaudeUsage {
+    fn check(&mut self, options: Options, force_generation: u64) -> ClaudeUsage {
         let changed = self.options != Some(options);
         self.options = Some(options);
-        if !options.enabled && !changed {
+        let force = force_generation != self.forced;
+        self.forced = force_generation;
+        let shell = statusline::git_bash_detected();
+        let shell_changed = self.shell.is_some_and(|last| last != shell);
+        self.shell = Some(shell);
+        if !options.enabled && !changed && !force {
             return self.update;
         }
         if let (Some(config), Some(exe), Some(path)) = (&self.config, &self.exe, &self.path) {
             let config_path = config.join("settings.json");
             let modified = mtime(&config_path);
-            if changed || modified != self.config_mtime {
-                if changed || self.version.is_none() {
+            if should_reconcile(changed, modified != self.config_mtime, shell_changed, force) {
+                self.update.git_bash = shell;
+                if changed || force || self.version.is_none() {
                     self.version = claude_install::probe_claude_version();
                 }
                 // The snapshot lives below <config>/sich/usage.
@@ -188,7 +239,7 @@ impl ClaudeWatch {
         if options.enabled {
             if let Some(path) = &self.path {
                 let modified = mtime(path);
-                if changed || modified != self.snapshot_mtime {
+                if changed || force || modified != self.snapshot_mtime {
                     self.snapshot = statusline::read_snapshot(path);
                     self.snapshot_mtime = modified;
                 }
@@ -216,11 +267,28 @@ pub(crate) struct UsageBar {
     codex: Option<Reading>,
     codex_error: Option<CodexUnavailable>,
     claude: ClaudeUsage,
+    /// Bumped by the settings UI; the poller does a full Claude recheck when it changes.
+    recheck: u64,
+    wake: Option<async_channel::Sender<()>>,
 }
 
 impl UsageBar {
+    /// Current Claude statusLine status text key for the settings dialog.
+    pub(crate) fn claude_status(&self) -> Option<Tr> {
+        statusline_status(self.claude.state, self.claude.failed, self.claude.git_bash)
+    }
+
+    /// Asks the poller to re-probe `claude --version` and reconcile the statusLine now.
+    pub(crate) fn request_recheck(&mut self) {
+        self.recheck += 1;
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
+        }
+    }
+
     pub(crate) fn watch(&mut self, window: &mut Window, cx: &mut Context<AppView>) {
         let (wake, rx) = async_channel::bounded::<()>(1);
+        self.wake = Some(wake.clone());
         let mut options = Options::get(cx);
         self.enable(options.enabled);
         let settings_wake = wake.clone();
@@ -253,7 +321,7 @@ impl UsageBar {
                     _ = timer => {},
                     result = wakeup => if result.is_err() { break },
                 }
-                let Ok((options, next_interval)) = view.update_in(cx, |view, window, cx| {
+                let Ok((options, recheck, next_interval)) = view.update_in(cx, |view, window, cx| {
                     let options = Options::get(cx);
                     view.usage_bar.enable(options.enabled);
                     view.usage_bar.tick(window, cx);
@@ -262,14 +330,14 @@ impl UsageBar {
                         .poll
                         .enabled_at
                         .and_then(|at| (at + START_DELAY).checked_duration_since(Instant::now()));
-                    (options, until_probe.unwrap_or(CHECK_INTERVAL))
+                    (options, view.usage_bar.recheck, until_probe.unwrap_or(CHECK_INTERVAL))
                 }) else {
                     break;
                 };
                 let (watcher, update) = cx
                     .background_executor()
                     .spawn(async move {
-                        let update = claude.check(options);
+                        let update = claude.check(options, recheck);
                         (claude, update)
                     })
                     .await;
@@ -278,6 +346,9 @@ impl UsageBar {
                     .update_in(cx, |view, _, cx| {
                         if options == Options::get(cx) && view.usage_bar.claude != update {
                             view.usage_bar.claude = update;
+                            // The settings dialog reads the status from a global, not from the view.
+                            cx.set_global(ClaudeStatusText(view.usage_bar.claude_status()));
+                            cx.refresh_windows();
                             cx.notify();
                         }
                     })
@@ -696,6 +767,54 @@ mod tests {
         assert_eq!(Period::Week.reset_time(Language::Uk, at, &zone).as_deref(), Some("сб, 21.11, 01:30"));
         assert_eq!(Period::Week.reset_time(Language::En, at, &zone).as_deref(), Some("Sat, 21.11, 01:30"));
         assert_eq!(Period::Week.reset_time(Language::Uk, i64::MAX, &zone), None);
+    }
+
+    #[test]
+    fn reconcile_runs_on_any_trigger_only() {
+        assert!(!should_reconcile(false, false, false, false));
+        assert!(should_reconcile(true, false, false, false));
+        assert!(should_reconcile(false, true, false, false));
+        assert!(should_reconcile(false, false, true, false));
+        assert!(should_reconcile(false, false, false, true));
+    }
+
+    #[test]
+    fn statusline_status_maps_every_state() {
+        use StatuslineState::*;
+        assert_eq!(statusline_status(Some(Installed), false, Some(true)), Some(Tr::ClaudeSlInstalledGitBash));
+        assert_eq!(statusline_status(Some(Installed), false, Some(false)), Some(Tr::ClaudeSlInstalledPowerShell));
+        assert_eq!(statusline_status(Some(Installed), false, None), Some(Tr::ClaudeSlInstalled));
+        assert_eq!(statusline_status(Some(Unavailable), false, None), Some(Tr::ClaudeSlUnavailable));
+        assert_eq!(statusline_status(Some(NeedsWrap), false, Some(true)), Some(Tr::ClaudeSlNeedsWrap));
+        assert_eq!(statusline_status(Some(UserEdited), false, None), Some(Tr::ClaudeSlEdited));
+        assert_eq!(statusline_status(Some(Off), false, None), None);
+        assert_eq!(statusline_status(None, false, None), None);
+        assert_eq!(statusline_status(None, true, None), Some(Tr::ClaudeSlFailed));
+        assert_eq!(statusline_status(Some(Installed), true, Some(true)), Some(Tr::ClaudeSlFailed));
+    }
+
+    #[test]
+    fn force_request_is_seen_once_and_shell_change_is_tracked() {
+        // No paths: nothing on disk is touched.
+        let mut watch = ClaudeWatch {
+            forced: 0,
+            shell: None,
+            path: None,
+            config: None,
+            exe: None,
+            options: None,
+            config_mtime: None,
+            snapshot_mtime: None,
+            version: None,
+            snapshot: None,
+            update: ClaudeUsage::default(),
+        };
+        let options = Options { enabled: false, wrap: false };
+        // Disabled and unchanged: no work, state untouched; a force request is consumed.
+        watch.check(options, 0);
+        watch.check(options, 1);
+        assert_eq!(watch.forced, 1);
+        assert_eq!(watch.shell, Some(statusline::git_bash_detected()));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -97,31 +97,61 @@ fn original_command(args: &[String]) -> Option<String> {
     Some(command.join(" "))
 }
 
-#[cfg(windows)]
-pub(crate) fn git_bash() -> Option<std::path::PathBuf> {
-    use std::path::PathBuf;
+/// Claude Code accepts `CLAUDE_CODE_GIT_BASH_PATH` only when it names a POSIX shell.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_shell_name(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+        ["bash.exe", "sh.exe", "bash", "sh"].iter().any(|shell| name.eq_ignore_ascii_case(shell))
+    })
+}
 
-    if let Some(path) = std::env::var_os("CLAUDE_CODE_GIT_BASH_PATH").map(PathBuf::from)
-        && path.is_file()
+/// Pure Git Bash lookup: the override, Program Files, the per-user install, then `git.exe` on
+/// PATH. A bare `bash.exe` on PATH is never used: it is usually the WSL launcher in System32.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn find_git_bash(
+    override_path: Option<PathBuf>,
+    program_files: &[PathBuf],
+    local_app_data: Option<PathBuf>,
+    path_dirs: &[PathBuf],
+    is_file: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if let Some(path) = override_path
+        && is_shell_name(&path)
+        && is_file(&path)
     {
         return Some(path);
     }
-
-    // Match a Git for Windows installation, avoiding the WSL launcher in System32.
-    let installed = ["ProgramFiles", "ProgramFiles(x86)"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(|root| PathBuf::from(root).join("Git").join("bin").join("bash.exe"));
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let on_path = std::env::split_paths(&path).filter_map(|dir| {
-        if dir.join("git.exe").is_file() {
-            let root = dir.parent()?;
-            Some(root.join("bin").join("bash.exe"))
-        } else {
-            None
-        }
+    let bash = |root: &Path| root.join("bin").join("bash.exe");
+    let installed = program_files.iter().map(|root| bash(&root.join("Git")));
+    let per_user = local_app_data.map(|root| bash(&root.join("Programs").join("Git")));
+    let on_path = path_dirs.iter().filter_map(|dir| {
+        if is_file(&dir.join("git.exe")) { Some(bash(dir.parent()?)) } else { None }
     });
-    installed.chain(on_path).find(|path| path.is_file())
+    installed.chain(per_user).chain(on_path).find(|path| is_file(path))
+}
+
+#[cfg(windows)]
+pub(crate) fn git_bash() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let program_files: Vec<_> = ["ProgramFiles", "ProgramFiles(x86)"].into_iter().filter_map(var).collect();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path_dirs: Vec<_> = std::env::split_paths(&path).collect();
+    find_git_bash(var("CLAUDE_CODE_GIT_BASH_PATH"), &program_files, var("LOCALAPPDATA"), &path_dirs, |path| {
+        path.is_file()
+    })
+}
+
+/// Whether the statusLine command is written for Git Bash. `None` where there is no such
+/// choice (non-Windows). Cheap: file stats only.
+pub fn git_bash_detected() -> Option<bool> {
+    #[cfg(windows)]
+    {
+        Some(git_bash().is_some())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 fn platform_shell(original: &str) -> Command {
@@ -252,6 +282,57 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("transcript_path"));
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
+    }
+
+    fn files<'a>(set: &'a [&'a str]) -> impl Fn(&Path) -> bool + 'a {
+        move |path| set.iter().any(|f| Path::new(f) == path)
+    }
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn git_bash_override_needs_a_shell_name_and_an_existing_file() {
+        let pf = [p("/pf")];
+        let existing = ["/x/Bash.EXE", "/x/sh", "/x/tool.exe", "/pf/Git/bin/bash.exe"];
+        for ok in ["/x/Bash.EXE", "/x/sh"] {
+            assert_eq!(find_git_bash(Some(p(ok)), &pf, None, &[], files(&existing)), Some(p(ok)));
+        }
+        // Wrong name: ignored, auto-detect wins.
+        assert_eq!(
+            find_git_bash(Some(p("/x/tool.exe")), &pf, None, &[], files(&existing)),
+            Some(p("/pf/Git/bin/bash.exe"))
+        );
+        // Missing file: ignored.
+        assert_eq!(
+            find_git_bash(Some(p("/x/missing/bash.exe")), &pf, None, &[], files(&existing)),
+            Some(p("/pf/Git/bin/bash.exe"))
+        );
+        assert_eq!(find_git_bash(Some(p("/x/missing/bash.exe")), &pf, None, &[], files(&[])), None);
+    }
+
+    #[test]
+    fn git_bash_locations_and_their_order() {
+        let pf = [p("/pf"), p("/pf86")];
+        let local = Some(p("/local"));
+        let path = [p("/tools/Git/cmd"), p("/other")];
+        let all = [
+            "/pf/Git/bin/bash.exe",
+            "/pf86/Git/bin/bash.exe",
+            "/local/Programs/Git/bin/bash.exe",
+            "/tools/Git/cmd/git.exe",
+            "/tools/Git/bin/bash.exe",
+        ];
+        let find = |set: &[&str]| find_git_bash(None, &pf, local.clone(), &path, files(set));
+        assert_eq!(find(&all), Some(p("/pf/Git/bin/bash.exe")));
+        assert_eq!(find(&all[1..]), Some(p("/pf86/Git/bin/bash.exe")));
+        assert_eq!(find(&all[2..]), Some(p("/local/Programs/Git/bin/bash.exe")));
+        assert_eq!(find(&all[3..]), Some(p("/tools/Git/bin/bash.exe")));
+        // A bash.exe without git.exe on PATH (e.g. the WSL launcher) is not used.
+        assert_eq!(find(&["/tools/Git/bin/bash.exe"]), None);
+        assert_eq!(find(&["/tools/Git/cmd/git.exe"]), None);
+        assert_eq!(find(&[]), None);
     }
 
     #[test]

@@ -81,6 +81,7 @@ pub fn open(app: Entity<AppView>, window: &mut Window, cx: &mut App) {
                             .label(tr(lang, Tr::ClaudeStatuslineWrap))
                             .on_click(|checked, _, cx| settings::set_claude_statusline_wrap(*checked, cx)),
                     )
+                    .children(prefs.usage_limits.then(|| claude_statusline_row(lang, app.clone(), cx)))
                     .child(
                         v_flex()
                             .gap_1()
@@ -187,6 +188,22 @@ fn notification_controls(lang: Language, app: Entity<AppView>, prefs: &settings:
                 .xsmall()
                 .label(tr(lang, Tr::TestNotification))
                 .on_click(move |_, _, cx| app.read(cx).test_notification(&settings::get(cx), cx)),
+        )
+}
+
+fn claude_statusline_row(lang: Language, app: Entity<AppView>, cx: &App) -> impl IntoElement {
+    let status = crate::usage_bar::claude_status_text(cx);
+    h_flex()
+        .gap_3()
+        .items_center()
+        .child(
+            Button::new("claude-statusline-reinstall")
+                .xsmall()
+                .label(tr(lang, Tr::ClaudeSlReinstall))
+                .on_click(move |_, _, cx| app.update(cx, |view, _| view.usage_bar.request_recheck())),
+        )
+        .children(
+            status.map(|key| div().text_xs().text_color(cx.theme().muted_foreground).child(tr(lang, key))),
         )
 }
 
