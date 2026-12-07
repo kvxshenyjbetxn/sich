@@ -2163,9 +2163,9 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             En => "Inside the project (.worktrees)",
         },
         Tr::WorktreeLocShared => match lang {
-            Uk => "Спільна тека (~/sich/worktrees)",
-            Ru => "Общая папка (~/sich/worktrees)",
-            En => "Shared folder (~/sich/worktrees)",
+            Uk => "Спільна тека (sich\\worktrees поруч із Sich)",
+            Ru => "Общая папка (sich\\worktrees рядом с Sich)",
+            En => "Shared folder (sich\\worktrees next to Sich)",
         },
         Tr::WorktreeLocSiblingDesc => match lang {
             Uk => "Застосовується до нових worktree. Приклад: E:\\dev\\game-feature-ui",
@@ -2178,9 +2178,9 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             En => "Applies to new worktrees. Example: E:\\dev\\game\\.worktrees\\feature\\ui (added to .git/info/exclude)",
         },
         Tr::WorktreeLocSharedDesc => match lang {
-            Uk => "Застосовується до нових worktree. Приклад: ~/sich/worktrees/game/feature/ui",
-            Ru => "Применяется к новым worktree. Пример: ~/sich/worktrees/game/feature/ui",
-            En => "Applies to new worktrees. Example: ~/sich/worktrees/game/feature/ui",
+            Uk => "Застосовується до нових worktree. Приклад: <тека Sich>\\sich\\worktrees\\game\\feature-ui",
+            Ru => "Применяется к новым worktree. Пример: <папка Sich>\\sich\\worktrees\\game\\feature-ui",
+            En => "Applies to new worktrees. Example: <Sich folder>\\sich\\worktrees\\game\\feature-ui",
         },
         Tr::NewTerminal => match lang {
             Uk => "Новий термінал",
