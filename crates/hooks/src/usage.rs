@@ -44,11 +44,7 @@ pub fn unix_seconds() -> i64 {
 
 /// The settings base used by the GUI, daemon and CLI.
 pub fn config_file(name: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("SICH_CONFIG_DIR")
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::config_dir)?;
-    Some(base.join("sich").join(name))
+    Some(sich_paths::config_base()?.join("sich").join(name))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

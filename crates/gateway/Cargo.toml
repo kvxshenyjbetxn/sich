@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "sich-gateway"
 version.workspace = true
 edition.workspace = true
@@ -23,6 +23,7 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 parking_lot.workspace = true
 dirs.workspace = true
+sich-paths.workspace = true
 rand = "0.9"
 base64 = "0.22"
 tempfile = "3"

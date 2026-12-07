@@ -8,11 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `<config>/sich`.
 pub fn sich_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("SICH_CONFIG_DIR") {
-        Some(d) if !d.is_empty() => Some(PathBuf::from(d)),
-        _ => dirs::config_dir(),
-    };
-    base.map(|d| d.join("sich"))
+    sich_paths::config_base().map(|d| d.join("sich"))
 }
 
 pub fn db_path() -> Option<PathBuf> {

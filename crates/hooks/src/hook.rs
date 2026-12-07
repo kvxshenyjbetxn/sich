@@ -72,7 +72,7 @@ pub fn run_hook(
     let socket = env
         .socket
         .clone()
-        .unwrap_or_else(|| sich_daemon::DEFAULT_SOCKET_NAME.to_string());
+        .unwrap_or_else(sich_paths::default_socket_name);
     let msgs = vec![
         ClientMsg::Hello { proto_version: PROTO_VERSION, client_name: "sich-hook".into() },
         ClientMsg::AgentHook { term_id, agent, payload },
@@ -162,7 +162,7 @@ pub fn log_path() -> Option<PathBuf> {
     if let Some(d) = std::env::var_os("SICH_LOG_DIR").filter(|d| !d.is_empty()) {
         return Some(PathBuf::from(d).join("hook.log"));
     }
-    Some(dirs::data_local_dir()?.join("sich").join("logs").join("hook.log"))
+    Some(sich_paths::data_base()?.join("sich").join("logs").join("hook.log"))
 }
 
 /// Appends a line; when the file is over 1 MiB it is truncated first. Errors are ignored.
@@ -277,7 +277,8 @@ mod tests {
             Ok(())
         };
         run_hook(&env(Some("1"), None), AgentKind::Claude, &mut Cursor::new(Vec::new()), &mut connect).unwrap();
-        assert_eq!(socket, sich_daemon::DEFAULT_SOCKET_NAME);
+        // Portable installs derive the default name from the install folder.
+        assert_eq!(socket, sich_paths::default_socket_name());
     }
 
     #[test]

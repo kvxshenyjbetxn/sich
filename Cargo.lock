@@ -7311,6 +7311,7 @@ dependencies = [
  "sich-git",
  "sich-hooks",
  "sich-orch",
+ "sich-paths",
  "sich-proto",
  "sich-term",
  "sys-locale",
@@ -7343,6 +7344,7 @@ dependencies = [
  "portable-pty",
  "serde",
  "serde_json",
+ "sich-paths",
  "sich-proto",
  "tempfile",
  "tokio",
@@ -7372,6 +7374,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sich-daemon",
+ "sich-paths",
  "sich-proto",
  "sich-remote-proto",
  "tempfile",
@@ -7406,6 +7409,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sich-daemon",
+ "sich-paths",
  "sich-proto",
  "tempfile",
  "thiserror 2.0.21",
@@ -7422,7 +7426,16 @@ dependencies = [
  "dirs 6.0.0",
  "rusqlite",
  "serde_json",
+ "sich-paths",
  "tempfile",
+]
+
+[[package]]
+name = "sich-paths"
+version = "0.1.56"
+dependencies = [
+ "dirs 6.0.0",
+ "dunce",
 ]
 
 [[package]]

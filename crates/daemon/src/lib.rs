@@ -31,17 +31,11 @@ pub use ring::RingBuffer;
 
 /// Base directory for the daemon executable copies and logs.
 pub fn data_local_dir() -> Option<PathBuf> {
-    std::env::var_os("SICH_DATA_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::data_local_dir)
+    sich_paths::data_base()
 }
 
 pub(crate) fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("SICH_CONFIG_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::config_dir)
+    sich_paths::config_base()
 }
 
 /// Starts file logging to `<data_local_dir>/sich/logs/daemon.log`. Keep the guard alive.

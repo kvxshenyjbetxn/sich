@@ -45,8 +45,9 @@ pub fn env_root() -> Option<PathBuf> {
     std::env::var_os("SICH_WORKTREE_ROOT").filter(|d| !d.is_empty()).map(PathBuf::from)
 }
 
+/// Folder holding the default `sich/worktrees` root: the portable root, else the home dir.
 pub fn home_dir() -> PathBuf {
-    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    sich_paths::worktree_home()
 }
 
 /// Pure path computation for a new worktree of `project` named `name`.

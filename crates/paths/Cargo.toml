@@ -1,0 +1,8 @@
+[package]
+name = "sich-paths"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dirs.workspace = true
+dunce = "1"

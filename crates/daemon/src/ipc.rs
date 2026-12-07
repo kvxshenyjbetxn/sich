@@ -8,12 +8,10 @@ use interprocess::local_socket::{GenericFilePath, GenericNamespaced, ListenerOpt
 
 pub const DEFAULT_SOCKET_NAME: &str = "sich-daemon";
 
-/// Socket name: env `SICH_SOCKET` if set, else `sich-daemon`.
+/// Socket name: env `SICH_SOCKET` if set, else `sich-daemon` (portable installs derive a
+/// per-folder name, see `sich_paths::default_socket_name`).
 pub fn socket_name_from_env() -> String {
-    std::env::var("SICH_SOCKET")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_SOCKET_NAME.to_string())
+    sich_paths::default_socket_name()
 }
 
 pub fn to_name(name: &str) -> io::Result<Name<'static>> {

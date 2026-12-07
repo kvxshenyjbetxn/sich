@@ -71,7 +71,7 @@ pub struct Opts {
 }
 
 fn config_dir() -> Option<PathBuf> {
-    std::env::var_os("SICH_CONFIG_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).or_else(dirs::config_dir)
+    sich_paths::config_base()
 }
 
 fn computer_name() -> String {
