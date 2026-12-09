@@ -40,15 +40,13 @@ pub(crate) fn tracked_worktrees(
             });
         }
     };
-    for project in projects {
+    // Sidebar order: nested groups (subgroups before projects), then ungrouped projects.
+    let tree = crate::groups::build_tree(projects, groups);
+    for (project, ancestors) in tree.flatten_projects() {
         if !project.is_git || project.error.is_some() || collapsed_projects.contains(&project.id) {
             continue;
         }
-        let group_collapsed = project
-            .group
-            .filter(|gid| groups.iter().any(|group| group.id == *gid))
-            .is_some_and(|gid| collapsed_groups.contains(&gid));
-        if group_collapsed {
+        if ancestors.iter().any(|gid| collapsed_groups.contains(gid)) {
             continue;
         }
         let (shown, _) = worktree_visibility::sidebar_worktrees(project, visibility, show_all, selected);
@@ -147,6 +145,26 @@ mod tests {
         assert_eq!(run(&grouped, &[group(5)], &[], &[6], &Store::default(), None).len(), 2);
         // A group id the daemon no longer lists is a plain ungrouped project.
         assert_eq!(run(&grouped, &[], &[], &[5], &Store::default(), None).len(), 2);
+    }
+
+    #[test]
+    fn a_collapsed_ancestor_group_hides_nested_projects_and_order_follows_the_sidebar() {
+        let groups = vec![
+            GroupInfo { id: 1, name: "game".into() },
+            GroupInfo { id: 2, name: "game/unity".into() },
+        ];
+        let projects = vec![
+            project(1, "/w/ungrouped", None, vec![wt("/w/ungrouped", Some("main"), true)]),
+            project(2, "/w/own", Some(1), vec![wt("/w/own", Some("main"), true)]),
+            project(3, "/w/nested", Some(2), vec![wt("/w/nested", Some("main"), true)]),
+        ];
+        let rows = run(&projects, &groups, &[], &[], &Store::default(), None);
+        // Subgroup projects come before the group's own projects, ungrouped last.
+        assert_eq!(paths(&rows), ["/w/nested", "/w/own", "/w/ungrouped"]);
+        let rows = run(&projects, &groups, &[], &[1], &Store::default(), None);
+        assert_eq!(paths(&rows), ["/w/ungrouped"]);
+        let rows = run(&projects, &groups, &[], &[2], &Store::default(), None);
+        assert_eq!(paths(&rows), ["/w/own", "/w/ungrouped"]);
     }
 
     #[test]

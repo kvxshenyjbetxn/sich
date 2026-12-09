@@ -1253,7 +1253,7 @@ impl AppView {
     fn set_selected(&mut self, key: WorkspaceKey, cx: &mut Context<Self>) {
         if self.ws.selected != key {
             // Make sure the selected worktree is visible: expand its project.
-            crate::groups::expand_to(&key, &self.projects, &mut self.collapsed, &mut self.collapsed_groups);
+            crate::groups::expand_to_in(&key, &self.projects, &self.groups, &mut self.collapsed, &mut self.collapsed_groups);
             settings::set_last_workspace(key.path().map(PathBuf::from), cx);
             self.ws.selected = key;
             self.dragged_terminal = None;

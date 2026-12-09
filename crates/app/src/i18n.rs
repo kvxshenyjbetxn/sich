@@ -180,6 +180,11 @@ pub enum Tr {
     Rename,
     DeleteGroup,
     DeleteGroupConfirm,
+    DeleteGroupConfirmNested,
+    NewSubgroup,
+    ToTopLevel,
+    GroupNameNoSlash,
+    GroupNameTaken,
     AddProjectToGroup,
     MoveToGroup,
     RemoveFromGroup,
@@ -832,6 +837,11 @@ impl Tr {
         Tr::Rename,
         Tr::DeleteGroup,
         Tr::DeleteGroupConfirm,
+        Tr::DeleteGroupConfirmNested,
+        Tr::NewSubgroup,
+        Tr::ToTopLevel,
+        Tr::GroupNameNoSlash,
+        Tr::GroupNameTaken,
         Tr::AddProjectToGroup,
         Tr::MoveToGroup,
         Tr::RemoveFromGroup,
@@ -2862,6 +2872,31 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Ru => "Проекты останутся, они лишь выйдут из группы.",
             En => "Projects stay, they just leave the group.",
         },
+        Tr::DeleteGroupConfirmNested => match lang {
+            Uk => "Підгрупи теж буде видалено, а їхні проєкти вийдуть із груп.",
+            Ru => "Подгруппы тоже будут удалены, а их проекты выйдут из групп.",
+            En => "Its subgroups are deleted too, and their projects become ungrouped.",
+        },
+        Tr::NewSubgroup => match lang {
+            Uk => "Нова підгрупа…",
+            Ru => "Новая подгруппа…",
+            En => "New subgroup…",
+        },
+        Tr::ToTopLevel => match lang {
+            Uk => "На верхній рівень",
+            Ru => "На верхний уровень",
+            En => "To top level",
+        },
+        Tr::GroupNameNoSlash => match lang {
+            Uk => "Назва не може містити «/»",
+            Ru => "Название не может содержать «/»",
+            En => "The name cannot contain \"/\"",
+        },
+        Tr::GroupNameTaken => match lang {
+            Uk => "Група з такою назвою вже існує",
+            Ru => "Группа с таким названием уже существует",
+            En => "A group with this name already exists",
+        },
         Tr::AddProjectToGroup => match lang {
             Uk => "Додати проєкт до групи",
             Ru => "Добавить проект в группу",
@@ -4672,6 +4707,16 @@ pub fn delete_group_text(lang: Language, name: &str) -> String {
     }
 }
 
+/// Confirmation text for deleting a group that has subgroups.
+pub fn delete_group_nested_text(lang: Language, name: &str) -> String {
+    let note = tr(lang, Tr::DeleteGroupConfirmNested);
+    match lang {
+        Language::Uk => format!("Видалити групу \u{ab}{name}\u{bb}? {note}"),
+        Language::Ru => format!("Удалить группу \u{ab}{name}\u{bb}? {note}"),
+        Language::En => format!("Delete group \u{ab}{name}\u{bb}? {note}"),
+    }
+}
+
 pub fn remove_project_text(lang: Language, name: &str) -> String {
     match lang {
         Language::Uk => format!("Видалити проєкт \u{ab}{name}\u{bb} із Sich? Файли на диску не буде змінено."),
@@ -4817,6 +4862,7 @@ mod tests {
             assert!(also_delete_branch(lang, "feat").contains("feat"));
             assert!(remove_project_text(lang, "proj").contains("proj"));
             assert!(delete_group_text(lang, "grp").contains("grp"));
+            assert!(delete_group_nested_text(lang, "grp").contains("grp"));
             assert!(new_worktree_title(lang, "proj").contains("proj"));
             assert!(daemon_incompatible(lang, Some(1), 2).contains("v1"));
             assert!(daemon_incompatible(lang, None, 2).contains("v2"));

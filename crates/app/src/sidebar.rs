@@ -22,7 +22,9 @@ use crate::agent_badge::{
 use crate::app_view::AppView;
 use crate::daemon_client::Snapshot;
 use crate::group_dialogs;
-use crate::groups::{group_badge, group_projects};
+use crate::groups::{
+    GroupNode, build_tree, can_move_to_top_level, group_badge, group_move_targets, path_label, tree_ordered_groups,
+};
 use crate::i18n::{Language, Tr, more_subagents, relative_time, tr};
 use crate::os;
 use crate::{notifications, settings, worktree_visibility};
@@ -192,9 +194,9 @@ fn copy_path(path: PathBuf) -> impl Fn(&ClickEvent, &mut gpui_kit::Window, &mut 
     move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()))
 }
 
-/// Groups a project can be moved to: every group except its current one.
+/// Groups a project can be moved to: every group except its current one, in tree order.
 pub fn move_targets(groups: &[GroupInfo], current: Option<GroupId>) -> Vec<&GroupInfo> {
-    groups.iter().filter(|g| Some(g.id) != current).collect()
+    tree_ordered_groups(groups).into_iter().filter(|g| Some(g.id) != current).collect()
 }
 
 fn project_menu(
@@ -222,7 +224,7 @@ fn project_menu(
             let mut m = m;
             for g in &targets {
                 let (app, gid) = (app.clone(), g.id);
-                m = m.item(PopupMenuItem::new(format!("\u{2192} {}", g.name)).on_click(
+                m = m.item(PopupMenuItem::new(format!("\u{2192} {}", path_label(&g.name))).on_click(
                     move |_, _, cx| app.read(cx).client.set_project_group(pid, Some(gid)),
                 ));
             }
@@ -251,18 +253,50 @@ fn project_menu(
     }))
 }
 
-fn group_menu(menu: PopupMenu, app: &Entity<AppView>, g: &GroupInfo, lang: Language) -> PopupMenu {
-    let (add, rename, delete) = (app.clone(), app.clone(), app.clone());
-    let (gid, rename_name, delete_name) = (g.id, g.name.clone(), g.name.clone());
-    menu.item(PopupMenuItem::new(tr(lang, Tr::AddProject)).on_click(move |_, _, cx| {
-        add.update(cx, |this, cx| this.pick_project(Some(gid), cx))
-    }))
-    .item(PopupMenuItem::new(tr(lang, Tr::RenameGroup)).on_click(move |_, window, cx| {
-        group_dialogs::open_rename_group(rename.clone(), gid, rename_name.clone(), window, cx)
-    }))
-    .separator()
-    .item(PopupMenuItem::new(tr(lang, Tr::DeleteGroup)).on_click(move |_, window, cx| {
-        group_dialogs::open_delete_group(delete.clone(), gid, delete_name.clone(), window, cx)
+fn group_menu(
+    menu: PopupMenu,
+    app: &Entity<AppView>,
+    g: &GroupInfo,
+    groups: &[GroupInfo],
+    lang: Language,
+    window: &mut gpui_kit::Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let (add, sub, rename, delete) = (app.clone(), app.clone(), app.clone(), app.clone());
+    let gid = g.id;
+    let mut menu = menu
+        .item(PopupMenuItem::new(tr(lang, Tr::AddProject)).on_click(move |_, _, cx| {
+            add.update(cx, |this, cx| this.pick_project(Some(gid), cx))
+        }))
+        .item(PopupMenuItem::new(tr(lang, Tr::NewSubgroup)).on_click(move |_, window, cx| {
+            group_dialogs::open_create_subgroup(sub.clone(), gid, window, cx)
+        }))
+        .item(PopupMenuItem::new(tr(lang, Tr::RenameGroup)).on_click(move |_, window, cx| {
+            group_dialogs::open_rename_group(rename.clone(), gid, window, cx)
+        }));
+    let targets: Vec<GroupInfo> = group_move_targets(groups, gid).into_iter().cloned().collect();
+    let to_top = can_move_to_top_level(groups, gid);
+    if !targets.is_empty() || to_top {
+        let app = app.clone();
+        menu = menu.submenu(tr(lang, Tr::MoveToGroup), window, cx, move |m, _w, _cx| {
+            let mut m = m;
+            if to_top {
+                let app = app.clone();
+                m = m.item(PopupMenuItem::new(tr(lang, Tr::ToTopLevel)).on_click(move |_, _, cx| {
+                    group_dialogs::move_group(&app, gid, None, cx)
+                }));
+            }
+            for t in &targets {
+                let (app, tid) = (app.clone(), t.id);
+                m = m.item(PopupMenuItem::new(format!("\u{2192} {}", path_label(&t.name))).on_click(
+                    move |_, _, cx| group_dialogs::move_group(&app, gid, Some(tid), cx),
+                ));
+            }
+            m
+        });
+    }
+    menu.separator().item(PopupMenuItem::new(tr(lang, Tr::DeleteGroup)).on_click(move |_, window, cx| {
+        group_dialogs::open_delete_group(delete.clone(), gid, window, cx)
     }))
 }
 
@@ -506,11 +540,11 @@ impl AppView {
             );
         }
 
-        let (grouped, ungrouped) = group_projects(&self.projects, &self.groups);
-        for (group, projects) in &grouped {
-            body = body.child(self.render_group(group, projects, snap, infos, lang, &app, cx));
+        let tree = build_tree(&self.projects, &self.groups);
+        for node in &tree.roots {
+            body = body.child(self.render_group(node, snap, infos, lang, &app, cx));
         }
-        for project in ungrouped {
+        for project in tree.ungrouped {
             body = body.child(self.render_project(project, 0., snap, infos, lang, &app, cx));
         }
 
@@ -533,8 +567,7 @@ impl AppView {
     #[allow(clippy::too_many_arguments)]
     fn render_group(
         &self,
-        group: &GroupInfo,
-        projects: &[&ProjectInfo],
+        node: &GroupNode<'_>,
         snap: &Snapshot,
         infos: &[TerminalInfo],
         lang: Language,
@@ -543,6 +576,7 @@ impl AppView {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let muted = theme.muted_foreground;
+        let group = node.group;
         let gid = group.id;
         let expanded = !self.collapsed_groups.contains(&gid);
         let hover_group = SharedString::from(format!("group-{gid}"));
@@ -551,6 +585,8 @@ impl AppView {
 
         let (add_app, menu_app, ctx_app) = (app.clone(), app.clone(), app.clone());
         let (menu_g, ctx_g) = (group.clone(), group.clone());
+        let (menu_groups, ctx_groups) = (self.groups.clone(), self.groups.clone());
+        let indent = node.depth as f32 * INDENT;
         let actions = h_flex()
             .gap_0p5()
             .invisible()
@@ -572,11 +608,13 @@ impl AppView {
                     .xsmall()
                     .icon(Icon::new(Ic::Ellipsis))
                     .tooltip(tr(lang, Tr::MoreActions))
-                    .dropdown_menu(move |menu, _w, _cx| group_menu(menu, &menu_app, &menu_g, lang)),
+                    .dropdown_menu(move |menu, w, cx| {
+                        group_menu(menu, &menu_app, &menu_g, &menu_groups, lang, w, cx)
+                    }),
             );
 
-        let badge = if expanded { None } else { group_badge(projects, infos) };
-        let row = row_base(("group", gid), false, 0., &theme)
+        let badge = if expanded { None } else { group_badge(&node.subtree_projects(), infos) };
+        let row = row_base(("group", gid), false, indent, &theme)
             .group(hover_group)
             .drag_over::<ProjectDrag>(move |style, drag, _, cx| {
                 if drop_app.upgrade().is_some_and(|app| drag.can_move_to(&app.read(cx).projects, gid)) {
@@ -613,17 +651,20 @@ impl AppView {
                     .truncate()
                     .text_size(px(13.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(group.name.clone()),
+                    .child(node.label.clone()),
             )
             .children(badge.map(|b| badge_element(&b, false, lang, ("group-agent", gid), cx)))
             .child(actions)
             .child(chevron(expanded, muted))
-            .context_menu(move |menu, _w, _cx| group_menu(menu, &ctx_app, &ctx_g, lang));
+            .context_menu(move |menu, w, cx| group_menu(menu, &ctx_app, &ctx_g, &ctx_groups, lang, w, cx));
 
         let mut col = v_flex().child(row);
         if expanded {
-            for p in projects {
-                col = col.child(self.render_project(p, INDENT, snap, infos, lang, app, cx));
+            for child in &node.children {
+                col = col.child(self.render_group(child, snap, infos, lang, app, cx));
+            }
+            for p in &node.projects {
+                col = col.child(self.render_project(p, indent + INDENT, snap, infos, lang, app, cx));
             }
         }
         col
@@ -1440,6 +1481,17 @@ mod tests {
         assert!(move_targets(&groups[..1], Some(1)).is_empty());
         // An unknown current group excludes nothing.
         assert_eq!(move_targets(&groups, Some(9)).len(), 2);
+    }
+
+    #[test]
+    fn project_move_targets_are_in_tree_order() {
+        let groups = vec![
+            GroupInfo { id: 1, name: "a".into() },
+            GroupInfo { id: 2, name: "b".into() },
+            GroupInfo { id: 3, name: "a/x".into() },
+        ];
+        let t = move_targets(&groups, Some(1));
+        assert_eq!(t.iter().map(|g| g.id).collect::<Vec<_>>(), [3, 2]);
     }
 
     #[test]
