@@ -67,7 +67,7 @@ const SAMPLE: &str = r#"{"data":{"repository":{"pullRequest":{
   "reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[
     {"id":"T1","isResolved":false,"isOutdated":true,"line":null,"startLine":null,"originalLine":12,"originalStartLine":10,"diffSide":"RIGHT","path":"src/a.rs",
      "comments":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[
-       {"id":"C1","databaseId":101,"author":{"__typename":"Bot","login":"copilot[bot]"},"body":"Use a map","createdAt":"2026-11-20T10:00:00Z","url":"https://x/c1","viewerDidAuthor":false,
+       {"id":"C1","databaseId":101,"author":{"__typename":"Bot","login":"copilot[bot]"},"body":"Use a map","bodyHTML":"<p>Use a map</p>","createdAt":"2026-11-20T10:00:00Z","url":"https://x/c1","viewerDidAuthor":false,
         "reactionGroups":[{"content":"THUMBS_UP","viewerHasReacted":true,"reactors":{"totalCount":3}},{"content":"HEART","viewerHasReacted":false,"reactors":{"totalCount":0}},{"content":"WEIRD","viewerHasReacted":false,"reactors":{"totalCount":2}}]},
        {"id":"C2","databaseId":102,"author":null,"body":"ghost reply","createdAt":"2026-11-20T11:00:00Z","url":"https://x/c2","viewerDidAuthor":false,"reactionGroups":[]}]}},
     {"id":"T2","isResolved":true,"isOutdated":false,"line":5,"startLine":3,"diffSide":"LEFT","path":"b.rs",
@@ -98,6 +98,8 @@ fn parses_a_realistic_conversation() {
         root.reactions,
         vec![Reaction { content: ReactionKind::ThumbsUp, count: 3, viewer_has: true }]
     );
+    assert_eq!(root.body_html.as_deref(), Some("<p>Use a map</p>"));
+    assert_eq!(t1.comments[1].body_html, None, "a missing bodyHTML is fine");
     assert_eq!(t1.comments[1].author, "ghost");
     assert!(!t1.comments[1].author_is_bot);
     let t2 = &conv.threads[1];
@@ -109,6 +111,15 @@ fn parses_a_realistic_conversation() {
     assert_eq!(conv.reviews.len(), 1, "empty review bodies are dropped");
     assert_eq!(conv.reviews[0].review_state.as_deref(), Some("CHANGES_REQUESTED"));
     assert_eq!(conv.total(), 4);
+}
+
+#[test]
+fn query_asks_for_the_rendered_body() {
+    assert!(COMMENT_FIELDS.contains("bodyHTML"));
+    let empty = parse_comment(&json!({"id": "x", "body": "b", "bodyHTML": ""}));
+    assert_eq!(empty.body_html, None);
+    let wrong_type = parse_comment(&json!({"id": "x", "body": "b", "bodyHTML": 3}));
+    assert_eq!(wrong_type.body_html, None);
 }
 
 #[test]

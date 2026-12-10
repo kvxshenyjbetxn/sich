@@ -193,25 +193,6 @@ pub(super) fn thread_location(path: &str, line: Option<u32>, start_line: Option<
     }
 }
 
-/// Removes `<!-- ... -->` blocks (bots put machine data there) and trims the result. An unclosed
-/// comment hides the rest of the text.
-pub(in crate::git_panel) fn strip_html_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        match rest[start + 4..].find("-->") {
-            Some(end) => rest = &rest[start + 4 + end + 3..],
-            None => {
-                rest = "";
-                break;
-            }
-        }
-    }
-    out.push_str(rest);
-    out.trim().to_owned()
-}
-
 /// Unix milliseconds of a GitHub timestamp (`2026-11-22T10:00:00Z`).
 pub(super) fn parse_iso_ms(text: &str) -> Option<u64> {
     let text = text.trim().strip_suffix('Z')?;
@@ -432,15 +413,6 @@ mod tests {
         assert_eq!(thread_location("a.rs", Some(5), Some(3)), "a.rs:3-5");
         assert_eq!(thread_location("a.rs", Some(5), Some(5)), "a.rs:5");
         assert_eq!(thread_location("a.rs", None, Some(3)), "a.rs");
-    }
-
-    #[test]
-    fn html_comments_are_stripped() {
-        assert_eq!(strip_html_comments("a <!-- hidden --> b"), "a  b");
-        assert_eq!(strip_html_comments("<!-- x -->\ntext\n<!-- y\nz -->"), "text");
-        assert_eq!(strip_html_comments("keep <!-- unclosed"), "keep");
-        assert_eq!(strip_html_comments("plain `<!-x>`"), "plain `<!-x>`");
-        assert_eq!(strip_html_comments(""), "");
     }
 
     #[test]

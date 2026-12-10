@@ -319,7 +319,7 @@ impl GitPanel {
             .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).child(tr(lang, Tr::DetTitle)));
         let body = (!collapsed).then(|| {
             let content = match entry.and_then(|entry| entry.data.as_ref()) {
-                Some(details) => self.pr_details_body(pr, details, entry, lang, cx),
+                Some(details) => self.pr_details_body(pr, details, entry, &gh.target.repo, lang, cx),
                 None => {
                     let text = match entry.and_then(|entry| entry.error.clone()) {
                         Some(error) => error.lines().take(3).collect::<Vec<_>>().join("\n"),
@@ -350,6 +350,7 @@ impl GitPanel {
         pr: &PullRequest,
         details: &PrDetails,
         entry: Option<&DetailsEntry>,
+        gh_repo: &sich_git::forge::RemoteRepo,
         lang: Language,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -366,12 +367,13 @@ impl GitPanel {
         let description = if details.body.trim().is_empty() {
             muted(tr(lang, Tr::DetNoDescription).to_owned()).into_any_element()
         } else {
-            let text = super::pr_comments::strip_html_comments(&details.body);
+            let link_ctx = crate::gh_markdown::GhLinkCtx::from_remote(gh_repo);
+            let view = crate::gh_markdown::view(("pr-desc", pr.number as usize), &details.body, &link_ctx, details.body_html.as_deref());
             div()
                 .min_w_0()
                 .text_size(px(12.))
                 .when(!expanded, |node| node.max_h(px(CLAMP_LINES as f32 * 18.)).overflow_hidden())
-                .child(gpui_kit::component::text::TextView::markdown(("pr-desc", pr.number as usize), text).selectable(true))
+                .child(view)
                 .into_any_element()
         };
         let reviewers = h_flex().flex_wrap().gap_1().children(

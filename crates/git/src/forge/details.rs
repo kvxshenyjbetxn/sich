@@ -36,6 +36,8 @@ pub struct RepoUser {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PrDetails {
     pub body: String,
+    /// GitHub's rendered description (signed URLs of private images); `None` when unavailable.
+    pub body_html: Option<String>,
     pub author: String,
     pub created_at: String,
     pub labels: Vec<Label>,
@@ -109,6 +111,13 @@ fn str_of<'a>(value: &'a Value, key: &str) -> &'a str {
     value.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
+/// `bodyHTML` of `gh api graphql` output for a pull request; `None` for anything unexpected.
+pub fn parse_body_html(json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    let html = value.pointer("/data/repository/pullRequest/bodyHTML")?.as_str()?;
+    (!html.is_empty()).then(|| html.to_owned())
+}
+
 /// Parses `gh pr view --json body,author,createdAt,labels,assignees,reviewRequests,latestReviews`.
 pub fn parse_details(json: &str) -> Result<PrDetails, ForgeError> {
     let value: Value = serde_json::from_str(json).map_err(invalid_json)?;
@@ -155,6 +164,7 @@ pub fn parse_details(json: &str) -> Result<PrDetails, ForgeError> {
     }
     Ok(PrDetails {
         body: str_of(&value, "body").to_owned(),
+        body_html: None,
         author: value.get("author").map(|a| str_of(a, "login")).unwrap_or("").to_owned(),
         created_at: str_of(&value, "createdAt").to_owned(),
         labels,
@@ -221,7 +231,27 @@ impl<E: GhExec> GitHub<E> {
             &argv(&["pr", "view", &number.to_string(), "--repo", &self.repo().gh_repo_arg(), "--json", DETAILS_FIELDS]),
             READ_TIMEOUT,
         )?;
-        parse_details(&output.stdout)
+        let mut details = parse_details(&output.stdout)?;
+        details.body_html = self.pr_body_html(number);
+        Ok(details)
+    }
+
+    /// Rendered description via a small GraphQL query. Fail-soft: any problem gives `None`.
+    fn pr_body_html(&self, number: u64) -> Option<String> {
+        let query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){bodyHTML}}}";
+        let args = self.api_args(&[
+            "graphql",
+            "-f",
+            &format!("query={query}"),
+            "-f",
+            &format!("owner={}", self.repo().owner),
+            "-f",
+            &format!("name={}", self.repo().name),
+            "-F",
+            &format!("number={number}"),
+        ]);
+        let output = self.run_ok(&args, READ_TIMEOUT).ok()?;
+        parse_body_html(&output.stdout)
     }
 
     /// Sets the title and description. The title is trimmed and must not be empty.
@@ -449,9 +479,28 @@ mod tests {
 
     #[test]
     fn details_call_argv() {
-        let exec = FakeExec::with(vec![ok(DETAILS)]);
-        github(&exec).pr_details(7).unwrap();
-        assert_eq!(exec.calls(), vec![strs(&["pr", "view", "7", "--repo", "o/r", "--json", DETAILS_FIELDS])]);
+        let exec = FakeExec::with(vec![ok(DETAILS), fail("graphql down")]);
+        let details = github(&exec).pr_details(7).unwrap();
+        let calls = exec.calls();
+        assert_eq!(calls[0], strs(&["pr", "view", "7", "--repo", "o/r", "--json", DETAILS_FIELDS]));
+        assert_eq!(calls[1][..2], strs(&["api", "graphql"])[..]);
+        assert!(calls[1].contains(&"number=7".to_owned()));
+        assert_eq!(details.body_html, None, "a failing graphql call is ignored");
+    }
+
+    #[test]
+    fn details_carry_the_rendered_body() {
+        let html = r#"{"data":{"repository":{"pullRequest":{"bodyHTML":"<p>hi</p>"}}}}"#;
+        let exec = FakeExec::with(vec![ok(DETAILS), ok(html)]);
+        assert_eq!(github(&exec).pr_details(7).unwrap().body_html.as_deref(), Some("<p>hi</p>"));
+    }
+
+    #[test]
+    fn body_html_parsing_is_fail_soft() {
+        assert_eq!(parse_body_html(r#"{"data":{"repository":{"pullRequest":{"bodyHTML":"x"}}}}"#).as_deref(), Some("x"));
+        for bad in ["", "nope", "{}", r#"{"data":null}"#, r#"{"data":{"repository":{"pullRequest":{"bodyHTML":""}}}}"#, r#"{"data":{"repository":{"pullRequest":{"bodyHTML":5}}}}"#] {
+            assert_eq!(parse_body_html(bad), None, "{bad}");
+        }
     }
 
     #[test]

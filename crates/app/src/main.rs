@@ -28,6 +28,8 @@ mod file_doc;
 mod file_view;
 mod fonts;
 mod gateway_host;
+mod gh_images;
+mod gh_markdown;
 mod paste_image;
 mod phone_cli;
 #[cfg(windows)]
@@ -197,6 +199,7 @@ fn run_ui(socket: String, force_takeover: bool) -> anyhow::Result<()> {
         app_menu::init(menu_tx, cx);
         term_settings::init(cx);
         settings::init(cx);
+        gh_images::init(cx);
         app_menu::install(settings::language(cx), cx);
         theme::apply(cx);
         agent_hooks::startup(cx);

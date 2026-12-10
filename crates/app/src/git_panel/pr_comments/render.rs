@@ -19,7 +19,8 @@ use sich_git::forge::{
     ReviewThread, filter_counts, group_comments,
 };
 
-use super::state::{Selection, parse_iso_ms, strip_html_comments, thread_location};
+use crate::gh_markdown::GhLinkCtx;
+use super::state::{Selection, parse_iso_ms, thread_location};
 use super::view::{PrComments, Target};
 use crate::git_panel::render::tool_button;
 use crate::i18n::{Language, Tr, relative_time, tr};
@@ -462,12 +463,12 @@ impl PrComments {
         let body: AnyElement = if editing_here {
             self.editor_box(self.editor.as_ref().expect("checked"), lang, cx)
         } else {
-            let text = strip_html_comments(&comment.body);
-            div()
-                .min_w_0()
-                .text_size(px(12.))
-                .child(TextView::markdown(eid("pc-md", &id), SharedString::from(text)).selectable(true))
-                .into_any_element()
+            let link_ctx = self.ctx.as_ref().map(|ctx| GhLinkCtx::from_remote(&ctx.repo));
+            let view = match &link_ctx {
+                Some(link_ctx) => crate::gh_markdown::view(eid("pc-md", &id), &comment.body, link_ctx, comment.body_html.as_deref()),
+                None => TextView::markdown(eid("pc-md", &id), SharedString::from(comment.body.clone())).selectable(true),
+            };
+            div().min_w_0().text_size(px(12.)).child(view).into_any_element()
         };
         Some(
             v_flex()

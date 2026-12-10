@@ -18,7 +18,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Extra pages fetched per connection after the first query.
 const MAX_EXTRA_PAGES: usize = 5;
 
-const COMMENT_FIELDS: &str = "id databaseId author{__typename login} body createdAt url viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}";
+const COMMENT_FIELDS: &str = "id databaseId author{__typename login} body bodyHTML createdAt url viewerDidAuthor reactionGroups{content viewerHasReacted reactors{totalCount}}";
 const PAGE_INFO: &str = "pageInfo{hasNextPage endCursor}";
 const THREAD_FIELDS: &str = "id isResolved isOutdated line startLine originalLine originalStartLine diffSide path";
 
@@ -92,6 +92,8 @@ pub struct PrComment {
     pub author: String,
     pub author_is_bot: bool,
     pub body: String,
+    /// GitHub's rendered HTML (carries signed URLs of private images); absent when not fetched.
+    pub body_html: Option<String>,
     pub created_at: String,
     pub url: String,
     pub viewer_did_author: bool,
@@ -240,6 +242,7 @@ fn parse_comment(value: &Value) -> PrComment {
         author_is_bot: is_bot(&typename, &author),
         author,
         body: text(value, "body"),
+        body_html: value.get("bodyHTML").and_then(Value::as_str).filter(|h| !h.is_empty()).map(str::to_owned),
         created_at: text(value, "createdAt"),
         url: text(value, "url"),
         viewer_did_author: flag(value, "viewerDidAuthor"),
