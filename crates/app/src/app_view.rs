@@ -33,6 +33,8 @@ use crate::file_view::FileView;
 use crate::git_panel::{DEFAULT_RIGHT_W, GitPanel, GitPanelEvent, MIN_RIGHT_W, clamp_right_w};
 use crate::i18n::{self, Tr, tr};
 use crate::notifications;
+use crate::issues_panel::IssuesPanel;
+use crate::issues_store::IssuesStore;
 use crate::pr_store::{PrStore, tone_color, tracked_worktrees};
 use crate::notify::{self, Cooldown, NotifyKind};
 use crate::quick_commands::{self, TemporaryCommand};
@@ -99,6 +101,8 @@ enum TerminalOpenKind {
     Handoff,
     /// "Resume" in the Agents tab: a terminal that runs `claude --resume` / `codex resume`.
     Resume,
+    /// "New worktree + Claude" from the Issues tab: the terminal that runs `claude "<line>"`.
+    IssueAgent,
 }
 
 /// A handoff line waiting for the new agent terminal to become ready.
@@ -220,6 +224,9 @@ pub struct AppView {
     sidebar_dragging: bool,
     git_panel: Entity<GitPanel>,
     pub(crate) pr_store: Entity<PrStore>,
+    issues_store: Entity<IssuesStore>,
+    issues_panel: Entity<IssuesPanel>,
+    pending_issue_agents: Vec<issues_agent::PendingIssueAgent>,
     pub(crate) right_panel: RightPanelState,
     right_dragging: bool,
     hidden_to_tray: bool,
@@ -243,6 +250,8 @@ impl AppView {
         let mut right_panel = saved.as_ref().map_or_else(RightPanelState::default, |s| s.right_panel);
         right_panel.width = right_panel.width.map(|width| clamp_right_w(width, f32::INFINITY, 0.));
         let pr_store = cx.new(|_| PrStore::new());
+        let issues_store = cx.new(|_| IssuesStore::new());
+        let issues_panel = cx.new(|cx| IssuesPanel::new(issues_store.clone(), cx));
         let git_panel = cx.new(|cx| {
             GitPanel::new(pr_store.clone(), right_panel.history_collapsed, right_panel.history_height, cx)
         });
@@ -422,6 +431,9 @@ impl AppView {
             sidebar_dragging: false,
             git_panel,
             pr_store,
+            issues_store,
+            issues_panel,
+            pending_issue_agents: Vec::new(),
             right_panel,
             right_dragging: false,
             hidden_to_tray: false,
@@ -567,6 +579,9 @@ impl AppView {
             }
         }).detach();
         cx.observe(&self.pr_store, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&self.issues_store, window, |this, _, event, window, cx| {
+            this.on_issues_event(event, window, cx);
+        }).detach();
         cx.subscribe_in(&self.git_panel, window, |this, _, event, window, cx| {
             this.on_git_panel_event(event, window, cx);
         }).detach();
@@ -1390,6 +1405,14 @@ impl AppView {
     /// Pastes `text` (without Enter) into an agent terminal of `worktree`, then shows and focuses
     /// it so the user can review and submit. Without an agent terminal the git panel shows an error.
     fn send_to_agent(&mut self, worktree: &std::path::Path, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.try_send_to_agent(worktree, text, window, cx) {
+            let message = tr(settings::language(cx), Tr::PrNoAgentTerminal).to_owned();
+            self.git_panel.update(cx, |panel, cx| panel.pr_report_error(worktree, message, cx));
+        }
+    }
+
+    /// Pastes `text` into the agent terminal of `worktree`; false when there is none.
+    fn try_send_to_agent(&mut self, worktree: &std::path::Path, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let key = WorkspaceKey::of(Some(worktree));
         let snapshot = self.client.snapshot();
         let mut entries: Vec<_> = snapshot
@@ -1408,11 +1431,11 @@ impl AppView {
             self.views.get(&id).is_some_and(|view| view.update(cx, |view, cx| view.paste_text(text, cx)))
         });
         match target.filter(|_| pasted) {
-            Some(id) => self.activate_terminal_in(key, id, window, cx),
-            None => {
-                let message = tr(settings::language(cx), Tr::PrNoAgentTerminal).to_owned();
-                self.git_panel.update(cx, |panel, cx| panel.pr_report_error(worktree, message, cx));
+            Some(id) => {
+                self.activate_terminal_in(key, id, window, cx);
+                true
             }
+            None => false,
         }
     }
 
@@ -1805,6 +1828,7 @@ impl AppView {
         }
         self.track_agents(snap, &settings::get(cx), cx);
         self.sync_pr_tracking(cx);
+        self.sync_issues(cx);
         self.update_tray(infos, cx);
         self.touch_session(infos, cx);
     }
@@ -1826,10 +1850,13 @@ impl AppView {
             if let Err(error) = crate::worktree_visibility::record_created(&root, &path) {
                 tracing::warn!("could not record created worktree: {error:#}");
             }
-            let key = WorkspaceKey::Worktree(path);
+            let key = WorkspaceKey::Worktree(path.clone());
             if workspace_exists(&key, &self.projects) {
                 self.set_selected(key.clone(), cx);
-                self.new_terminal_in(key, cx);
+                match self.take_issue_command(&root, &path) {
+                    Some(command) => self.open_issue_agent(key, &command, cx),
+                    None => self.new_terminal_in(key, cx),
+                }
             }
         }
         match crate::worktree_visibility::reconcile(&self.projects) {
@@ -2078,13 +2105,15 @@ impl AppView {
 
     fn finish_pending_terminal_opens(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let failures = self.client.take_failed_terminal_opens();
-        let (mut failed_split, mut failed_quick, mut failed_handoff, mut failed_resume) = (false, false, false, false);
+        let (mut failed_split, mut failed_quick, mut failed_handoff, mut failed_resume, mut failed_issue) =
+            (false, false, false, false, false);
         self.pending_terminal_opens.retain(|request| {
             if failures.contains(&request.token) {
                 match request.kind {
                     TerminalOpenKind::Split { .. } => failed_split = true,
                     TerminalOpenKind::QuickTab => failed_quick = true,
                     TerminalOpenKind::Resume => failed_resume = true,
+                    TerminalOpenKind::IssueAgent => failed_issue = true,
                     TerminalOpenKind::Handoff => {
                         failed_handoff = true;
                         self.pending_handoffs.retain(|handoff| handoff.token != request.token);
@@ -2095,10 +2124,13 @@ impl AppView {
             request.started.elapsed() <= RESTORE_TIMEOUT && match request.kind {
                 TerminalOpenKind::Split { target, .. } => self.terminal_layouts
                     .get(&request.workspace).is_some_and(|layout| layout.contains(target)),
-                TerminalOpenKind::QuickTab | TerminalOpenKind::Handoff | TerminalOpenKind::Resume => true,
+                TerminalOpenKind::QuickTab
+                | TerminalOpenKind::Handoff
+                | TerminalOpenKind::Resume
+                | TerminalOpenKind::IssueAgent => true,
             }
         });
-        for (failed, key) in [(failed_split, Tr::TerminalSplitFailed), (failed_quick, Tr::QuickCommandOpenFailed), (failed_handoff, Tr::HandoffOpenFailed), (failed_resume, Tr::AgentsResumeFailed)] {
+        for (failed, key) in [(failed_split, Tr::TerminalSplitFailed), (failed_quick, Tr::QuickCommandOpenFailed), (failed_handoff, Tr::HandoffOpenFailed), (failed_resume, Tr::AgentsResumeFailed), (failed_issue, Tr::IssuesClaudeOpenFailed)] {
             if failed {
                 let message = tr(settings::language(cx), key);
                 cx.defer_in(window, move |_, window, cx| {
@@ -2127,7 +2159,7 @@ impl AppView {
                     command.observe(entry.info.exited.is_some(), sich_orch::paths::now_ms());
                     self.quick_terminals.insert(entry.info.id, command);
                 }
-                TerminalOpenKind::Handoff | TerminalOpenKind::Resume => {
+                TerminalOpenKind::Handoff | TerminalOpenKind::Resume | TerminalOpenKind::IssueAgent => {
                     self.activate_terminal_in(key.clone(), entry.info.id, window, cx);
                 }
             }
@@ -2382,22 +2414,29 @@ impl AppView {
     fn render_right_panel(&self, width: f32, lang: i18n::Language, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let pr_visible = self.pr_tab_visible(cx);
-        let active_tab = self.right_panel.tab.effective(pr_visible);
+        let issues_visible = self.issues_tab_visible(cx);
+        let active_tab = self.right_panel.tab.effective_with(pr_visible, issues_visible);
         let glyph = self.ws.selected.path().and_then(|path| self.pr_store.read(cx).glyph_for(path));
         // Both tabs are views of the same panel entity (it needs the status for either).
         let pane = match active_tab {
             RightTab::Context => self.render_context_panel(lang, cx),
             RightTab::Images => self.render_images_panel(width, lang, cx),
             RightTab::Agents => self.agents_panel.clone().into_any_element(),
+            RightTab::Issues => self.issues_panel.clone().into_any_element(),
             _ => self.git_panel.clone().into_any_element(),
         };
-        let tabs = RightTab::ALL.iter().copied().filter(|&tab| tab != RightTab::Pr || pr_visible).map(|tab| {
+        let tabs = RightTab::ALL.iter().copied().filter(|&tab| match tab {
+            RightTab::Pr => pr_visible,
+            RightTab::Issues => issues_visible,
+            _ => true,
+        }).map(|tab| {
             let (id, icon, label) = match tab {
                 RightTab::Git => ("right-tab-git", Ic::GitBranch, Tr::Git),
                 RightTab::Pr => ("right-tab-pr", Ic::GitPullRequest, Tr::PrTabLabel),
                 RightTab::Context => ("right-tab-context", Ic::Layers, Tr::CtxTab),
                 RightTab::Images => ("right-tab-images", Ic::Image, Tr::ImgTab),
                 RightTab::Agents => ("right-tab-agents", Ic::Bot, Tr::AgentsTab),
+                RightTab::Issues => ("right-tab-issues", Ic::CircleDot, Tr::IssuesTab),
             };
             let active = active_tab == tab;
             let dot = glyph
@@ -2640,7 +2679,7 @@ impl AppView {
     }
 
     fn effective_right_tab(&self, cx: &gpui_kit::App) -> RightTab {
-        self.right_panel.tab.effective(self.pr_tab_visible(cx))
+        self.right_panel.tab.effective_with(self.pr_tab_visible(cx), self.issues_tab_visible(cx))
     }
 
     /// Feeds the PR store the worktrees to keep up to date (the selected one plus every sidebar
@@ -2886,6 +2925,8 @@ fn should_refresh_on_activation(last: Option<Instant>, now: Instant) -> bool {
 fn restore_ready(first_list_count: Option<usize>, projects_loaded: bool) -> Option<usize> {
     first_list_count.filter(|_| projects_loaded)
 }
+
+mod issues_agent;
 
 #[cfg(test)]
 mod tests {

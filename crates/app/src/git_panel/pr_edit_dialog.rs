@@ -178,14 +178,14 @@ impl Render for EditDialog {
 // ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PickKind {
+pub(crate) enum PickKind {
     Reviewer,
     Label,
     Assignee,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Candidate {
+pub(crate) struct Candidate {
     pub value: String,
     /// Second line: a person's name; empty for labels.
     pub hint: String,
@@ -196,7 +196,7 @@ pub(super) struct Candidate {
 const MAX_SHOWN: usize = 50;
 
 /// Candidates matching `query` (case-insensitive, in value or hint), without the `exclude`d ones.
-pub(super) fn filter_candidates(items: &[Candidate], query: &str, exclude: &[String]) -> Vec<Candidate> {
+pub(crate) fn filter_candidates(items: &[Candidate], query: &str, exclude: &[String]) -> Vec<Candidate> {
     let query = query.trim().trim_start_matches('@').to_lowercase();
     items
         .iter()
@@ -213,7 +213,7 @@ pub(super) fn filter_candidates(items: &[Candidate], query: &str, exclude: &[Str
 
 /// The free-text entry offered for `query`: trimmed (a leading `@` dropped for people), never
 /// empty, never an existing candidate or already-chosen value, and a plausible login for people.
-pub(super) fn custom_entry(kind: PickKind, query: &str, items: &[Candidate], exclude: &[String]) -> Option<String> {
+pub(crate) fn custom_entry(kind: PickKind, query: &str, items: &[Candidate], exclude: &[String]) -> Option<String> {
     let mut text = query.trim();
     if kind != PickKind::Label {
         text = text.trim_start_matches('@');

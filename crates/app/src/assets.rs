@@ -44,6 +44,11 @@ gpui_kit::assets::icon_assets!(ExtraIcons, [
     Send,
     Image,
     ImageOff,
+    CircleDot,
+    CircleSlash,
+    MessageSquare,
+    Milestone,
+    Tag,
 ]);
 
 /// Agent icons (single-color SVGs, tinted at render time): `(asset path, bytes)`.

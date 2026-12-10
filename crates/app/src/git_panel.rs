@@ -11,7 +11,7 @@ mod pr_card;
 mod pr_checks;
 mod pr_comments;
 mod pr_details;
-mod pr_edit_dialog;
+pub(crate) mod pr_edit_dialog;
 mod pr_files;
 mod pr_dialog;
 mod render;

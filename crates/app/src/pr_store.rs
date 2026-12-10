@@ -26,6 +26,7 @@ use sich_git::forge::{
 };
 use sich_git::Repo;
 
+pub(crate) use agent::agent_prompts_dir;
 pub(crate) use checks::{ChecksState, DetailState};
 pub(crate) use glyph::{Glyph, Tone, glyph, glyph_of_pr, tone_color};
 pub(crate) use model::{PrAction, PrEntry, PrKey, PrTarget, PrView, is_conflicting, pr_key, section_visible};
@@ -96,6 +97,16 @@ impl PrStore {
     pub(crate) fn section_visible_for(&self, path: Option<&Path>) -> bool {
         let entry = path.and_then(|path| self.entry(path));
         section_visible(self.enabled, entry.and_then(PrEntry::branch), entry)
+    }
+
+    /// The GitHub repository the issues of `path` live in (the base repository: the upstream for a
+    /// fork), once the target of the worktree is resolved. `None` when `github_prs` is off, the
+    /// remote is not GitHub or the target is still unknown.
+    pub(crate) fn github_repo_for(&self, path: Option<&Path>) -> Option<RemoteRepo> {
+        if !self.enabled {
+            return None;
+        }
+        Some(self.entry(path?)?.target.as_ref()?.repo.clone())
     }
 
     /// Glyph of the pull request of `path`, if the worktree has one and it is not stale.

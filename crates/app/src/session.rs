@@ -48,18 +48,28 @@ pub enum RightTab {
     Images,
     /// History of the agents' sessions on disk (last in the enum: older session files still parse).
     Agents,
+    /// GitHub issues of the selected worktree's repository (last in the enum: older session files still parse).
+    Issues,
 }
 
 impl RightTab {
-    pub const ALL: &'static [Self] = &[Self::Git, Self::Pr, Self::Context, Self::Images, Self::Agents];
+    pub const ALL: &'static [Self] = &[Self::Git, Self::Pr, Self::Context, Self::Images, Self::Agents, Self::Issues];
 
     /// The tab to actually show: the "Pull request" tab exists only while the PR section does,
-    /// otherwise the panel falls back to Git (the saved choice is kept for when it returns).
-    pub fn effective(self, pr_visible: bool) -> Self {
+    /// the "Issues" tab only while the repository is on GitHub; otherwise the panel falls back
+    /// to Git (the saved choice is kept for when the tab returns).
+    pub fn effective_with(self, pr_visible: bool, issues_visible: bool) -> Self {
         match self {
             Self::Pr if !pr_visible => Self::Git,
+            Self::Issues if !issues_visible => Self::Git,
             tab => tab,
         }
+    }
+
+    /// Like `effective_with` for callers that only know about the PR tab.
+    #[cfg(test)]
+    pub fn effective(self, pr_visible: bool) -> Self {
+        self.effective_with(pr_visible, true)
     }
 }
 
@@ -749,7 +759,7 @@ mod tests {
         assert_eq!(RightTab::Pr.effective(false), RightTab::Git);
         assert_eq!(RightTab::Git.effective(true), RightTab::Git);
         assert_eq!(RightTab::Git.effective(false), RightTab::Git);
-        assert_eq!(RightTab::ALL, &[RightTab::Git, RightTab::Pr, RightTab::Context, RightTab::Images, RightTab::Agents]);
+        assert_eq!(RightTab::ALL, &[RightTab::Git, RightTab::Pr, RightTab::Context, RightTab::Images, RightTab::Agents, RightTab::Issues]);
         assert_eq!(RightTab::Agents.effective(false), RightTab::Agents);
         assert_eq!(RightTab::Images.effective(false), RightTab::Images);
         assert_eq!(RightTab::Context.effective(false), RightTab::Context);
@@ -774,6 +784,23 @@ mod tests {
         let json = serde_json::to_string(&Session { right_panel: prefs, ..Default::default() }).unwrap();
         assert!(json.contains(r#""tab":"images""#), "{json}");
         assert_eq!(Session::parse(&json).unwrap().right_panel.tab, RightTab::Images);
+    }
+
+    #[test]
+    fn issues_tab_round_trips_and_old_sessions_still_parse() {
+        let prefs = RightPanelState { tab: RightTab::Issues, ..RightPanelState::default() };
+        let json = serde_json::to_string(&Session { right_panel: prefs, ..Default::default() }).unwrap();
+        assert!(json.contains(r#""tab":"issues""#), "{json}");
+        assert_eq!(Session::parse(&json).unwrap().right_panel.tab, RightTab::Issues);
+        // A session written before the tab existed has no such value and still parses.
+        let old = Session::parse(r#"{"right_panel":{"open":false,"tab":"agents"}}"#).unwrap();
+        assert_eq!(old.right_panel.tab, RightTab::Agents);
+        assert_eq!(RightTab::ALL.last(), Some(&RightTab::Issues), "Issues stays the last variant");
+        // Falls back to Git while the repository is not on GitHub; other tabs are unaffected.
+        assert_eq!(RightTab::Issues.effective_with(true, false), RightTab::Git);
+        assert_eq!(RightTab::Issues.effective_with(false, true), RightTab::Issues);
+        assert_eq!(RightTab::Pr.effective_with(false, true), RightTab::Git);
+        assert_eq!(RightTab::Agents.effective_with(false, false), RightTab::Agents);
     }
 
     #[test]

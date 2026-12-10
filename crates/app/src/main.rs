@@ -43,6 +43,8 @@ mod git_panel;
 mod group_dialogs;
 mod groups;
 mod i18n;
+mod issues_panel;
+mod issues_store;
 mod input;
 mod shortcuts;
 mod spin;
