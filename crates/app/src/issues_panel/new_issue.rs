@@ -219,7 +219,7 @@ impl NewIssueDialog {
             .child(
                 Button::new(("issue-new-add", kind as usize))
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(Icon::new(Ic::Plus))
                     .tooltip(tr(lang, Tr::DetAdd))
                     .on_click(cx.listener(move |this, _, window, cx| this.start_pick(kind, window, cx))),

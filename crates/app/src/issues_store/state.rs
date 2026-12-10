@@ -2,7 +2,7 @@
 //! its issues and the transitions between them. No GPUI and no `gh` here, so every rule is
 //! unit-tested; `IssuesStore` only feeds results in.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use sich_git::forge::{
@@ -22,6 +22,107 @@ pub(crate) type RepoKey = String;
 
 pub(crate) fn repo_key(repo: &RemoteRepo) -> RepoKey {
     repo.web_url().to_ascii_lowercase()
+}
+
+/// Which repository the tab shows when the worktree belongs to a fork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Side {
+    /// The base repository (the upstream of a fork), the same one the PR tab uses.
+    #[default]
+    Upstream,
+    /// The fork the branch is pushed to.
+    Fork,
+}
+
+/// The repositories the tab can show for a worktree and the user's choice between them. The
+/// choice is remembered per base repository (a project) for the session.
+#[derive(Debug, Default)]
+pub(crate) struct Sources {
+    base: Option<RemoteRepo>,
+    fork: Option<RemoteRepo>,
+    /// `hasIssuesEnabled` answers by fork key.
+    fork_issues: HashMap<RepoKey, bool>,
+    /// Forks whose answer is being fetched.
+    checking: HashSet<RepoKey>,
+    choices: HashMap<RepoKey, Side>,
+}
+
+/// What the switcher offers: always the upstream; the fork only when it is another repository
+/// that has issues enabled (`fork_issues == Some(true)`; unknown yet counts as not offered).
+pub(crate) fn offered_repos(
+    base: &RemoteRepo,
+    fork: Option<&RemoteRepo>,
+    fork_issues: Option<bool>,
+) -> Vec<(Side, RemoteRepo)> {
+    let mut offered = vec![(Side::Upstream, base.clone())];
+    if let Some(fork) = fork.filter(|fork| !fork.same_repo(base))
+        && fork_issues == Some(true)
+    {
+        offered.push((Side::Fork, fork.clone()));
+    }
+    offered
+}
+
+impl Sources {
+    /// `true` when the inputs differ from the current ones (and were taken).
+    pub(crate) fn set(&mut self, base: Option<RemoteRepo>, fork: Option<RemoteRepo>) -> bool {
+        if self.base == base && self.fork == fork {
+            return false;
+        }
+        self.base = base;
+        self.fork = fork;
+        true
+    }
+
+    /// The fork to ask `hasIssuesEnabled` about (once per fork), marking the question as running.
+    pub(crate) fn begin_fork_check(&mut self) -> Option<RemoteRepo> {
+        let (base, fork) = (self.base.as_ref()?, self.fork.as_ref()?);
+        if fork.same_repo(base) {
+            return None;
+        }
+        let key = repo_key(fork);
+        if self.fork_issues.contains_key(&key) || self.checking.contains(&key) {
+            return None;
+        }
+        let fork = fork.clone();
+        self.checking.insert(key);
+        Some(fork)
+    }
+
+    pub(crate) fn finish_fork_check(&mut self, fork: &RemoteRepo, enabled: bool) {
+        let key = repo_key(fork);
+        self.checking.remove(&key);
+        self.fork_issues.insert(key, enabled);
+    }
+
+    pub(crate) fn offered(&self) -> Vec<(Side, RemoteRepo)> {
+        let Some(base) = &self.base else { return Vec::new() };
+        let known = self.fork.as_ref().and_then(|fork| self.fork_issues.get(&repo_key(fork)).copied());
+        offered_repos(base, self.fork.as_ref(), known)
+    }
+
+    /// The side shown: the remembered choice while it is still offered, else the upstream.
+    pub(crate) fn side(&self) -> Side {
+        let Some(base) = &self.base else { return Side::Upstream };
+        let chosen = self.choices.get(&repo_key(base)).copied().unwrap_or_default();
+        if self.offered().iter().any(|(side, _)| *side == chosen) { chosen } else { Side::Upstream }
+    }
+
+    /// The repository the tab shows.
+    pub(crate) fn repo(&self) -> Option<RemoteRepo> {
+        let side = self.side();
+        self.offered().into_iter().find(|(offered, _)| *offered == side).map(|(_, repo)| repo)
+    }
+
+    /// Remembers `side` for this project. `false` when it is not offered or already shown.
+    pub(crate) fn choose(&mut self, side: Side) -> bool {
+        let Some(base) = &self.base else { return false };
+        if side == self.side() || !self.offered().iter().any(|(offered, _)| *offered == side) {
+            return false;
+        }
+        self.choices.insert(repo_key(base), side);
+        true
+    }
 }
 
 /// Why a read failed, in the terms the panel shows.
@@ -825,5 +926,93 @@ mod tests {
         let a = RemoteRepo::parse("https://github.com/Foo/Bar.git").unwrap();
         let b = RemoteRepo::parse("git@github.com:foo/bar.git").unwrap();
         assert_eq!(repo_key(&a), repo_key(&b));
+    }
+
+    fn repo(owner: &str, name: &str) -> RemoteRepo {
+        RemoteRepo::parse(&format!("https://github.com/{owner}/{name}.git")).unwrap()
+    }
+
+    #[test]
+    fn the_fork_is_offered_only_when_it_differs_and_has_issues() {
+        let (up, fork) = (repo("GTNH", "AE2"), repo("kvx", "AE2"));
+        let sides = |offered: Vec<(Side, RemoteRepo)>| offered.into_iter().map(|(side, _)| side).collect::<Vec<_>>();
+        assert_eq!(sides(offered_repos(&up, None, None)), [Side::Upstream]);
+        assert_eq!(sides(offered_repos(&up, Some(&fork), Some(true))), [Side::Upstream, Side::Fork]);
+        assert_eq!(sides(offered_repos(&up, Some(&fork), Some(false))), [Side::Upstream]);
+        assert_eq!(sides(offered_repos(&up, Some(&fork), None)), [Side::Upstream], "unknown yet");
+        assert_eq!(sides(offered_repos(&up, Some(&repo("gtnh", "ae2")), Some(true))), [Side::Upstream], "same repo");
+        let offered = offered_repos(&up, Some(&fork), Some(true));
+        assert_eq!(offered[0].1, up);
+        assert_eq!(offered[1].1, fork);
+    }
+
+    fn fork_sources() -> Sources {
+        let mut sources = Sources::default();
+        assert!(sources.set(Some(repo("GTNH", "AE2")), Some(repo("kvx", "AE2"))));
+        sources
+    }
+
+    #[test]
+    fn upstream_is_the_default_and_the_fork_check_runs_once() {
+        let mut sources = fork_sources();
+        assert_eq!(sources.side(), Side::Upstream);
+        assert_eq!(sources.repo(), Some(repo("GTNH", "AE2")));
+        assert!(!sources.choose(Side::Fork), "not offered before the answer");
+        let fork = sources.begin_fork_check().expect("asked once");
+        assert_eq!(fork, repo("kvx", "AE2"));
+        assert_eq!(sources.begin_fork_check(), None, "already running");
+        sources.finish_fork_check(&fork, true);
+        assert_eq!(sources.begin_fork_check(), None, "answered");
+        assert_eq!(sources.offered().len(), 2);
+        assert_eq!(sources.side(), Side::Upstream, "still upstream until the user switches");
+    }
+
+    #[test]
+    fn switching_picks_the_fork_repository_and_is_remembered_per_project() {
+        let mut sources = fork_sources();
+        let fork = sources.begin_fork_check().unwrap();
+        sources.finish_fork_check(&fork, true);
+        assert!(sources.choose(Side::Fork));
+        assert_eq!(sources.repo(), Some(repo("kvx", "AE2")));
+        assert!(!sources.choose(Side::Fork), "already shown");
+        // Another worktree of the same project keeps the choice.
+        assert!(!sources.set(Some(repo("GTNH", "AE2")), Some(repo("kvx", "AE2"))));
+        assert_eq!(sources.side(), Side::Fork);
+        // Another project is not affected, and coming back remembers.
+        assert!(sources.set(Some(repo("o", "other")), None));
+        assert_eq!(sources.repo(), Some(repo("o", "other")));
+        assert!(!sources.choose(Side::Fork));
+        sources.set(Some(repo("GTNH", "AE2")), Some(repo("kvx", "AE2")));
+        assert_eq!(sources.repo(), Some(repo("kvx", "AE2")));
+        assert!(sources.choose(Side::Upstream));
+        assert_eq!(sources.repo(), Some(repo("GTNH", "AE2")));
+    }
+
+    #[test]
+    fn a_fork_without_issues_is_never_chosen() {
+        let mut sources = fork_sources();
+        let fork = sources.begin_fork_check().unwrap();
+        sources.finish_fork_check(&fork, false);
+        assert_eq!(sources.offered().len(), 1);
+        assert!(!sources.choose(Side::Fork));
+        assert_eq!(sources.repo(), Some(repo("GTNH", "AE2")));
+    }
+
+    #[test]
+    fn no_base_means_no_repository() {
+        let mut sources = Sources::default();
+        assert_eq!(sources.repo(), None);
+        assert!(sources.offered().is_empty());
+        assert!(!sources.choose(Side::Fork));
+        assert_eq!(sources.begin_fork_check(), None);
+        // A fork identical to the base never needs a check.
+        sources.set(Some(repo("a", "b")), Some(repo("A", "B")));
+        assert_eq!(sources.begin_fork_check(), None);
+    }
+
+    #[test]
+    fn each_repository_has_its_own_list_and_details() {
+        // The store keeps one `RepoState` per repository key, so a switch never mixes them.
+        assert_ne!(repo_key(&repo("GTNH", "AE2")), repo_key(&repo("kvx", "AE2")));
     }
 }

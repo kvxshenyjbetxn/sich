@@ -25,6 +25,8 @@ pub(crate) struct PrTarget {
     pub repo: RemoteRepo,
     /// Owner of the head repository when it differs from the base (cross-repository PRs).
     pub head_owner: Option<String>,
+    /// The head repository (the fork the branch is pushed to) when it differs from the base.
+    pub head_repo: Option<RemoteRepo>,
     /// A local remote pointing at the base repository, if there is one.
     pub base_remote: Option<String>,
     /// The branch pull requests normally target.
@@ -320,6 +322,7 @@ pub(crate) fn resolve_target(repo: &Repo) -> Option<PrTarget> {
     });
     Some(PrTarget {
         remote,
+        head_repo: resolution.cross_repo.then(|| head.clone()),
         repo: resolution.repo,
         head_owner: resolution.head_owner,
         base_remote: resolution.remote,

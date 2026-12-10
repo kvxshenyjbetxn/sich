@@ -18,7 +18,7 @@ use gpui_kit::{AppContext as _, Context, EventEmitter, Task};
 use sich_git::forge::{GitHub, IssueDetails, NewIssue, RemoteRepo, issue_agent_line, issue_report};
 
 pub(crate) use state::{
-    Due, LoadError, Op, PAGE_SIZE, Query, RepoKey, RepoState, ViewMode, repo_key,
+    Due, LoadError, Op, PAGE_SIZE, Query, RepoKey, RepoState, Side, Sources, ViewMode, repo_key,
 };
 
 use crate::i18n::{Tr, tr};
@@ -66,6 +66,10 @@ pub(crate) type Done<T> = Box<dyn FnOnce(Result<T, String>, &mut Context<IssuesS
 pub(crate) struct IssuesStore {
     repos: HashMap<RepoKey, RepoState>,
     ctx: Option<IssuesCtx>,
+    /// The worktree `ctx` was made for.
+    worktree: Option<PathBuf>,
+    /// The upstream and fork repositories and which of them the tab shows.
+    sources: Sources,
     /// The Issues tab is on screen.
     visible: bool,
     /// The window is focused and not hidden in the tray.
@@ -103,21 +107,77 @@ impl IssuesStore {
 
     // ---- inputs from the app --------------------------------------------------------------------
 
-    /// What the tab shows right now. Cheap and idempotent: the app calls it every frame.
-    pub(crate) fn set_context(&mut self, ctx: Option<IssuesCtx>, visible: bool, active: bool, cx: &mut Context<Self>) {
-        if self.ctx == ctx && self.visible == visible && self.active == active {
+    /// The repositories the switcher offers (upstream first) and the one shown.
+    pub(crate) fn offered(&self) -> (Vec<(Side, RemoteRepo)>, Side) {
+        (self.sources.offered(), self.sources.side())
+    }
+
+    fn is_shown(&self) -> bool {
+        self.ctx.is_some() && self.visible && self.active
+    }
+
+    /// What the tab shows right now: the worktree to run `gh` in, its base repository and the
+    /// fork it is pushed to (when that is another repository). Cheap and idempotent: the app
+    /// calls it every frame.
+    pub(crate) fn set_context(
+        &mut self,
+        worktree: Option<PathBuf>,
+        base: Option<RemoteRepo>,
+        fork: Option<RemoteRepo>,
+        visible: bool,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let was_shown = self.is_shown();
+        let changed = self.sources.set(base, fork) | (self.worktree != worktree);
+        if !changed && self.visible == visible && self.active == active {
             return;
         }
-        let was_shown = self.ctx.is_some() && self.visible && self.active;
-        let was_key = self.ctx.as_ref().map(IssuesCtx::key);
-        self.ctx = ctx;
+        self.worktree = worktree;
         self.visible = visible;
         self.active = active;
+        self.check_fork(cx);
+        self.apply_context(was_shown, cx);
+    }
+
+    /// The user picked the upstream or the fork. The other repository's state is kept as it was.
+    pub(crate) fn set_side(&mut self, side: Side, cx: &mut Context<Self>) {
+        let was_shown = self.is_shown();
+        if self.sources.choose(side) {
+            self.apply_context(was_shown, cx);
+        }
+    }
+
+    /// Asks (once per fork) whether the fork has issues; the switcher shows the fork after that.
+    fn check_fork(&mut self, cx: &mut Context<Self>) {
+        let (Some(dir), Some(fork)) = (self.worktree.clone(), self.sources.begin_fork_check()) else { return };
+        let asked = fork.clone();
+        let job = cx.background_spawn(async move { GitHub::new(dir, asked).has_issues_enabled() });
+        cx.spawn(async move |store, cx| {
+            let enabled = job.await;
+            let _ = store.update(cx, |store, cx| {
+                let was_shown = store.is_shown();
+                store.sources.finish_fork_check(&fork, enabled);
+                store.apply_context(was_shown, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Recomputes what is shown from the worktree and the chosen repository; polls when it just
+    /// became visible or the repository changed.
+    fn apply_context(&mut self, was_shown: bool, cx: &mut Context<Self>) {
+        let was_key = self.ctx.as_ref().map(IssuesCtx::key);
+        self.ctx = self
+            .worktree
+            .clone()
+            .zip(self.sources.repo())
+            .map(|(worktree, repo)| IssuesCtx { worktree, repo });
         let now_key = self.ctx.as_ref().map(IssuesCtx::key);
         if let Some(key) = &now_key {
             self.state_mut(key);
         }
-        if self.ctx.is_some() && visible && active {
+        if self.is_shown() {
             self.ensure_timer(cx);
             if !was_shown || was_key != now_key {
                 self.poll(Due::Activation, cx);

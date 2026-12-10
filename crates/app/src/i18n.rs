@@ -711,8 +711,6 @@ pub enum Tr {
     IssuesLoadMore,
     IssuesMetaOpened,
     IssuesMetaUpdated,
-    IssuesAgo,
-    IssuesCommentsCount,
     IssuesBack,
     IssuesSendPaste,
     IssuesSendWorktree,
@@ -721,6 +719,8 @@ pub enum Tr {
     IssuesStateNotPlanned,
     IssuesStateDuplicate,
     IssuesHeaderMeta,
+    IssuesRepoUpstreamTip,
+    IssuesRepoForkTip,
     IssuesDetailsSection,
     IssuesAssignees,
     IssuesLabels,
@@ -1413,8 +1413,6 @@ impl Tr {
         Tr::IssuesLoadMore,
         Tr::IssuesMetaOpened,
         Tr::IssuesMetaUpdated,
-        Tr::IssuesAgo,
-        Tr::IssuesCommentsCount,
         Tr::IssuesBack,
         Tr::IssuesSendPaste,
         Tr::IssuesSendWorktree,
@@ -1423,6 +1421,8 @@ impl Tr {
         Tr::IssuesStateNotPlanned,
         Tr::IssuesStateDuplicate,
         Tr::IssuesHeaderMeta,
+        Tr::IssuesRepoUpstreamTip,
+        Tr::IssuesRepoForkTip,
         Tr::IssuesDetailsSection,
         Tr::IssuesAssignees,
         Tr::IssuesLabels,
@@ -4670,16 +4670,6 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Ru => "обновлено {when}",
             En => "updated {when}",
         },
-        Tr::IssuesAgo => match lang {
-            Uk => "{when} тому",
-            Ru => "{when} назад",
-            En => "{when} ago",
-        },
-        Tr::IssuesCommentsCount => match lang {
-            Uk => "Коментарів: {n}",
-            Ru => "Комментариев: {n}",
-            En => "Comments: {n}",
-        },
         Tr::IssuesBack => match lang {
             Uk => "Назад до списку",
             Ru => "Назад к списку",
@@ -4716,9 +4706,19 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             En => "Closed as duplicate",
         },
         Tr::IssuesHeaderMeta => match lang {
-            Uk => "{user} · відкрито {when} · коментарів: {n}",
-            Ru => "{user} · открыто {when} · комментариев: {n}",
-            En => "{user} opened {when} · comments: {n}",
+            Uk => "{user} · відкрито {when} · {comments}",
+            Ru => "{user} · открыто {when} · {comments}",
+            En => "{user} opened {when} · {comments}",
+        },
+        Tr::IssuesRepoUpstreamTip => match lang {
+            Uk => "Задачі основного (upstream) репозиторію: туди йдуть pull request'и цього проєкту",
+            Ru => "Задачи основного (upstream) репозитория: туда идут pull request'ы этого проекта",
+            En => "Issues of the upstream repository, where this project's pull requests go",
+        },
+        Tr::IssuesRepoForkTip => match lang {
+            Uk => "Задачі вашого форку: репозиторію, куди пушиться ця гілка",
+            Ru => "Задачи вашего форка: репозитория, куда пушится эта ветка",
+            En => "Issues of your fork, the repository this branch is pushed to",
         },
         Tr::IssuesDetailsSection => match lang {
             Uk => "Деталі",
@@ -5026,6 +5026,34 @@ pub fn download_progress(lang: Language, done: u64, total: u64) -> String {
         Language::En => "MB",
     };
     format!("{:.1} / {:.1} {unit} ({}%)", mb(done), mb(total), crate::updater::percent(done, total))
+}
+
+/// The three plural forms of Ukrainian and Russian (English only uses `One` and `Many`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluralForm {
+    /// 1, 21, 31 ... (not 11)
+    One,
+    /// 2-4, 22-24 ... (not 12-14)
+    Few,
+    /// everything else
+    Many,
+}
+
+/// The plural form of `n` in `lang`.
+pub fn plural_form(lang: Language, n: u64) -> PluralForm {
+    match lang {
+        Language::En => {
+            if n == 1 { PluralForm::One } else { PluralForm::Many }
+        }
+        Language::Uk | Language::Ru => {
+            let (last, last2) = (n % 10, n % 100);
+            match (last, last2) {
+                (1, l) if l != 11 => PluralForm::One,
+                (2..=4, l) if !(12..=14).contains(&l) => PluralForm::Few,
+                _ => PluralForm::Many,
+            }
+        }
+    }
 }
 
 /// "N sessions" with the right plural form.

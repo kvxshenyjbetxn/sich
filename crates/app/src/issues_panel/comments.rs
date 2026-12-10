@@ -50,7 +50,7 @@ impl IssuesPanel {
         let heading = div()
             .text_size(px(11.))
             .text_color(theme.muted_foreground)
-            .child(tr(lang, Tr::IssuesCommentsCount).replace("{n}", &details.comments.len().to_string()));
+            .child(format::comments_count(lang, details.comments.len() as u64));
         let now = now_unix_ms();
         let url = details.summary.url.clone();
         let truncated = details.comments_truncated.then(|| {
@@ -220,7 +220,7 @@ impl IssuesPanel {
         let toggle = subject.to_owned();
         let add = Button::new(eid("issue-react-add", subject))
             .ghost()
-            .xsmall()
+            .small()
             .icon(Icon::new(Ic::Plus))
             .selected(picker_open)
             .tooltip(tr(lang, Tr::CommentsAddReaction))

@@ -69,6 +69,7 @@ const DELETE_COMMENT: &str = "mutation($id:ID!){ deleteIssueComment(input:{id:$i
 const QUERY_ASSIGNABLE: &str = "query($owner:String!,$repo:String!){ repository(owner:$owner,name:$repo){ assignableUsers(first:100){nodes{login}} } }";
 const QUERY_MILESTONES: &str = "query($owner:String!,$repo:String!){ repository(owner:$owner,name:$repo){ milestones(first:100,states:OPEN){nodes{title}} } }";
 const QUERY_VIEWER: &str = "query{ viewer{login} }";
+const QUERY_HAS_ISSUES: &str = "query($owner:String!,$repo:String!){ repository(owner:$owner,name:$repo){ hasIssuesEnabled } }";
 
 fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|part| (*part).to_owned()).collect()
@@ -335,6 +336,17 @@ impl<E: GhExec> GitHub<E> {
     /// Titles of the open milestones (first 100).
     pub fn issue_milestones(&self) -> Result<Vec<String>, ForgeError> {
         self.repo_names(QUERY_MILESTONES, "milestones", "title")
+    }
+
+    /// Whether the repository has issues turned on. Fail-soft: any error or unexpected answer
+    /// counts as enabled (only an explicit `false` hides the issues).
+    pub fn has_issues_enabled(&self) -> bool {
+        let (owner, repo) = (self.repo().owner.clone(), self.repo().name.clone());
+        let argv = self.issue_gql(QUERY_HAS_ISSUES, &[("owner", &owner), ("repo", &repo)], &[]);
+        self.issue_graphql(&argv, READ_TIMEOUT)
+            .ok()
+            .and_then(|value| value.pointer("/data/repository/hasIssuesEnabled").and_then(Value::as_bool))
+            .unwrap_or(true)
     }
 
     pub fn issue_viewer_login(&self) -> Result<String, ForgeError> {
@@ -799,5 +811,27 @@ mod tests {
         let gh = github(&exec);
         assert!(gh.issue_viewer_login().is_err());
         assert_eq!(gh.issue_viewer_login().unwrap_err(), ForgeError::NotAuthenticated);
+    }
+
+    #[test]
+    fn has_issues_enabled_is_fail_soft() {
+        let exec = FakeExec::with(vec![
+            ok(r#"{"data":{"repository":{"hasIssuesEnabled":false}}}"#),
+            ok(r#"{"data":{"repository":{"hasIssuesEnabled":true}}}"#),
+            fail(1, "boom"),
+            fail(4, ""),
+            ok("not json"),
+            ok(r#"{"data":{"repository":null}}"#),
+            Err(ForgeError::GhMissing),
+        ]);
+        let gh = github(&exec);
+        assert!(!gh.has_issues_enabled());
+        assert!(gh.has_issues_enabled());
+        for _ in 0..5 {
+            assert!(gh.has_issues_enabled(), "errors and odd answers assume enabled");
+        }
+        let call = &exec.calls()[0];
+        assert!(call.iter().any(|a| a.contains("hasIssuesEnabled")));
+        assert!(call.contains(&"owner=o".to_owned()) && call.contains(&"repo=r".to_owned()));
     }
 }

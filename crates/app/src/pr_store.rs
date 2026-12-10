@@ -109,6 +109,15 @@ impl PrStore {
         Some(self.entry(path?)?.target.as_ref()?.repo.clone())
     }
 
+    /// The fork `path`'s branch is pushed to, when it is a different repository from the base one
+    /// (`github_repo_for`). Same availability rules as `github_repo_for`.
+    pub(crate) fn github_fork_for(&self, path: Option<&Path>) -> Option<RemoteRepo> {
+        if !self.enabled {
+            return None;
+        }
+        self.entry(path?)?.target.as_ref()?.head_repo.clone()
+    }
+
     /// Glyph of the pull request of `path`, if the worktree has one and it is not stale.
     pub(crate) fn glyph_for(&self, path: &Path) -> Option<Glyph> {
         if !self.enabled {

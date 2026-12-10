@@ -42,6 +42,7 @@ pub(crate) fn target(base: Option<&str>) -> crate::pr_store::PrTarget {
         remote: "origin".into(),
         repo: remote(),
         head_owner: None,
+        head_repo: None,
         base_remote: Some("origin".into()),
         base: base.map(str::to_owned),
         base_ref: base.map(|base| format!("origin/{base}")),

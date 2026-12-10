@@ -14,7 +14,7 @@ use sich_git::forge::{IssueLabel, IssueSort, IssueStateFilter, IssueSummary};
 use super::format::{self, StateKind};
 use super::{IssuesPanel, muted_line, tool_button};
 use crate::i18n::{Language, Tr, tr};
-use crate::issues_store::{IssuesCtx, LoadError, RepoState};
+use crate::issues_store::{IssuesCtx, LoadError, RepoState, Side};
 use crate::sidebar::now_unix_ms;
 
 const SORTS: [(IssueSort, Tr); 5] = [
@@ -159,9 +159,32 @@ impl IssuesPanel {
             .p_2()
             .border_b_1()
             .border_color(theme.border)
+            .children(self.repo_switcher(lang, cx))
             .child(top)
             .child(h_flex().gap_1().items_center().child(segments).child(div().flex_1()).children(summary).child(sort))
             .into_any_element()
+    }
+
+    /// `upstream/name | fork/name` when the worktree's fork has issues of its own.
+    fn repo_switcher(&self, lang: Language, cx: &Context<Self>) -> Option<AnyElement> {
+        let (offered, current) = self.store.read(cx).offered();
+        if offered.len() < 2 {
+            return None;
+        }
+        let buttons = offered.into_iter().map(|(side, repo)| {
+            let (id, tip) = match side {
+                Side::Upstream => ("issues-repo-upstream", Tr::IssuesRepoUpstreamTip),
+                Side::Fork => ("issues-repo-fork", Tr::IssuesRepoForkTip),
+            };
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .label(format!("{}/{}", repo.owner, repo.name))
+                .tooltip(tr(lang, tip))
+                .selected(side == current)
+                .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |store, cx| store.set_side(side, cx))))
+        });
+        Some(h_flex().gap_0p5().min_w_0().children(buttons).into_any_element())
     }
 
     fn rows(&self, ctx: &IssuesCtx, state: &RepoState, lang: Language, cx: &Context<Self>) -> AnyElement {

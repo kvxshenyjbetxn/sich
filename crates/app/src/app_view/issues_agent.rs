@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::issues_store::agent::{claude_command, host_shell, worktree_name};
-use crate::issues_store::{IssuesCtx, IssuesEvent};
+use crate::issues_store::IssuesEvent;
 
 /// How long a requested worktree is waited for.
 const PENDING_TTL: Duration = Duration::from_secs(90);
@@ -51,10 +51,10 @@ impl AppView {
     pub(super) fn sync_issues(&mut self, cx: &mut Context<Self>) {
         let path = self.ws.selected.path().map(Path::to_path_buf);
         let repo = self.pr_store.read(cx).github_repo_for(path.as_deref());
-        let ctx = path.zip(repo).map(|(worktree, repo)| IssuesCtx { worktree, repo });
+        let fork = self.pr_store.read(cx).github_fork_for(path.as_deref());
         let visible = self.right_panel.open && !self.hidden_to_tray && self.effective_right_tab(cx) == RightTab::Issues;
         let active = self.window_active && !self.hidden_to_tray;
-        self.issues_store.update(cx, |store, cx| store.set_context(ctx, visible, active, cx));
+        self.issues_store.update(cx, |store, cx| store.set_context(path, repo, fork, visible, active, cx));
 
         self.pending_issue_agents.retain(|p| p.started.elapsed() <= PENDING_TTL);
         if self.pending_issue_agents.is_empty() {

@@ -127,7 +127,7 @@ impl IssuesPanel {
             .child(
                 Button::new("issue-back")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .icon(Icon::new(Ic::ArrowLeft))
                     .tooltip(tr(lang, Tr::IssuesBack))
                     .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
@@ -228,7 +228,7 @@ impl IssuesPanel {
         let meta_text = tr(lang, Tr::IssuesHeaderMeta)
             .replace("{user}", &summary.author)
             .replace("{when}", &format::ago_text(lang, now, &summary.created_at))
-            .replace("{n}", &summary.comment_count.to_string());
+            .replace("{comments}", &format::comments_count(lang, u64::from(summary.comment_count)));
         let meta = h_flex()
             .gap_2()
             .items_center()

@@ -55,8 +55,9 @@ pub(crate) struct IssuesPanel {
     _store_events: Subscription,
 }
 
+/// An icon-only button with a 24x24 px hit area (`small` icon buttons) and a hover background.
 pub(super) fn tool_button(id: impl Into<gpui_kit::ElementId>, icon: Ic, label: &'static str) -> Button {
-    Button::new(id).ghost().xsmall().icon(Icon::new(icon)).tooltip(label)
+    Button::new(id).ghost().small().icon(Icon::new(icon)).tooltip(label)
 }
 
 /// A small muted line of text.
