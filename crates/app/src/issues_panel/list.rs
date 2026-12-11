@@ -165,26 +165,56 @@ impl IssuesPanel {
             .into_any_element()
     }
 
-    /// `upstream/name | fork/name` when the worktree's fork has issues of its own.
+    /// One dropdown `owner/name` when the worktree's fork has issues of its own.
     fn repo_switcher(&self, lang: Language, cx: &Context<Self>) -> Option<AnyElement> {
         let (offered, current) = self.store.read(cx).offered();
         if offered.len() < 2 {
             return None;
         }
-        let buttons = offered.into_iter().map(|(side, repo)| {
-            let (id, tip) = match side {
-                Side::Upstream => ("issues-repo-upstream", Tr::IssuesRepoUpstreamTip),
-                Side::Fork => ("issues-repo-fork", Tr::IssuesRepoForkTip),
-            };
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .label(format!("{}/{}", repo.owner, repo.name))
-                .tooltip(tr(lang, tip))
-                .selected(side == current)
-                .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |store, cx| store.set_side(side, cx))))
-        });
-        Some(h_flex().gap_0p5().min_w_0().children(buttons).into_any_element())
+        let name_of = |repo: &sich_git::forge::RemoteRepo| format!("{}/{}", repo.owner, repo.name);
+        let current_name = offered.iter().find(|(side, _)| *side == current).map(|(_, repo)| name_of(repo))?;
+        let (icon, tip) = match current {
+            Side::Upstream => (Ic::BookMarked, Tr::IssuesRepoUpstreamTip),
+            Side::Fork => (Ic::GitFork, Tr::IssuesRepoForkTip),
+        };
+        let items: Vec<(Side, String)> = offered
+            .iter()
+            .map(|(side, repo)| {
+                let suffix = match side {
+                    Side::Upstream => Tr::IssuesRepoUpstream,
+                    Side::Fork => Tr::IssuesRepoFork,
+                };
+                (*side, format!("{} ({})", name_of(repo), tr(lang, suffix)))
+            })
+            .collect();
+        let panel = cx.weak_entity();
+        let button = Button::new("issues-repo")
+            .ghost()
+            .xsmall()
+            .tooltip(tr(lang, tip))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .min_w_0()
+                    .child(Icon::new(icon).size(px(11.)).flex_shrink_0())
+                    .child(div().min_w_0().truncate().text_size(px(11.)).child(current_name))
+                    .child(Icon::new(Ic::ChevronDown).size(px(11.)).flex_shrink_0()),
+            )
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for (side, label) in &items {
+                    let side = *side;
+                    let panel = panel.clone();
+                    menu = menu.item(PopupMenuItem::new(label.clone()).checked(side == current).on_click(
+                        move |_, _, cx| {
+                            let _ = panel.update(cx, |this, cx| this.store.update(cx, |store, cx| store.set_side(side, cx)));
+                        },
+                    ));
+                }
+                menu
+            });
+        Some(h_flex().min_w_0().child(button).into_any_element())
     }
 
     fn rows(&self, ctx: &IssuesCtx, state: &RepoState, lang: Language, cx: &Context<Self>) -> AnyElement {

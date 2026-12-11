@@ -49,6 +49,8 @@ gpui_kit::assets::icon_assets!(ExtraIcons, [
     MessageSquare,
     Milestone,
     Tag,
+    GitFork,
+    BookMarked,
 ]);
 
 /// Agent icons (single-color SVGs, tinted at render time): `(asset path, bytes)`.
