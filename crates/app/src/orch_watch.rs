@@ -15,8 +15,6 @@ use crate::i18n::{Language, Tr, tr};
 /// How often the watcher looks at the database and the terminals.
 pub const TICK: Duration = Duration::from_millis(500);
 pub const WORKTREE_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
-/// Pause between the pasted pointer text and the Enter that submits it.
-pub const ENTER_DELAY: Duration = Duration::from_millis(300);
 
 static USER_TYPED: LazyLock<Mutex<HashMap<TermId, Instant>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 

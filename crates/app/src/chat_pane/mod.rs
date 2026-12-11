@@ -2,8 +2,13 @@
 //! and composer. The `claude` CLI keeps running in the PTY; the chat only reads its status and
 //! types into it like the user would.
 
+mod feed;
 mod logic;
+mod render_rows;
+mod rows;
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as Ic;
@@ -12,7 +17,8 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Size, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, Focusable as _, FollowMode, InteractiveElement as _,
+    IntoElement, ListAlignment, ListState, Task, list,
     ParentElement as _, Render, Styled as _, Subscription, Transformation, WeakEntity, Window, div, percentage,
     px, rgb,
 };
@@ -26,18 +32,20 @@ use crate::settings;
 use crate::spin::Spin;
 use crate::view::TerminalView;
 
+use feed::{Feed, FeedInput, Snapshot, Update};
+use render_rows::{RowEnv, render_row};
+
 pub use logic::{
     ComposerAction, PaneMode, PermissionChoice, chat_available, composer_action, effective_mode, interrupt_bytes,
     permission_keys, should_send,
 };
 
-/// Pause between the pasted prompt and the Enter that submits it: Claude Code's TUI can drop an
-/// Enter that arrives in the same chunk as a bracketed paste.
-const SUBMIT_DELAY: Duration = Duration::from_millis(60);
 /// Width of the centered content column (messages and composer).
 const COLUMN_W: f32 = 760.;
 const TOOLBAR_H: f32 = 30.;
 const SPIN_PERIOD: Duration = Duration::from_millis(1000);
+/// How often the transcript file is polled while the chat is shown.
+const POLL_INTERVAL: Duration = Duration::from_millis(400);
 
 pub struct ChatPane {
     term: TermId,
@@ -47,6 +55,17 @@ pub struct ChatPane {
     agent: Option<AgentStatus>,
     input: Entity<TextareaState>,
     _input_sub: Subscription,
+    list: ListState,
+    /// Latest conversation from the background poller.
+    snapshot: Option<Arc<Snapshot>>,
+    /// Open thinking blocks, tool cards and command outputs (by item key).
+    expanded: HashSet<String>,
+    /// Tool results shown in full (by tool key).
+    show_all: HashSet<String>,
+    /// The list follows the tail (the user has not scrolled up).
+    following: bool,
+    /// Dropped (and so cancelled) when the pane leaves chat mode.
+    poller: Option<Task<()>>,
 }
 
 impl ChatPane {
@@ -75,7 +94,35 @@ impl ChatPane {
             }
             _ => {}
         });
-        Self { term, app, view, client, agent, input, _input_sub: sub }
+        let list = ListState::new(0, ListAlignment::Top, px(400.));
+        list.set_follow_mode(FollowMode::Tail);
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |event, _, cx| {
+            let following = event.is_following_tail;
+            let _ = weak.update(cx, |pane, cx| {
+                if pane.following != following {
+                    pane.following = following;
+                    cx.notify();
+                }
+            });
+        });
+        let mut pane = Self {
+            term,
+            app,
+            view,
+            client,
+            agent,
+            input,
+            _input_sub: sub,
+            list,
+            snapshot: None,
+            expanded: HashSet::new(),
+            show_all: HashSet::new(),
+            following: true,
+            poller: None,
+        };
+        pane.set_active(true, cx);
+        pane
     }
 
     /// Called by the app on every status change of the terminal.
@@ -84,6 +131,92 @@ impl ChatPane {
             self.agent = agent;
             cx.notify();
         }
+    }
+
+    /// The transcript is polled only while the pane shows the chat.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            self.poller = None;
+        } else if self.poller.is_none() {
+            self.start_poller(cx);
+        }
+    }
+
+    fn feed_input(&self, claude_dir: &Option<std::path::PathBuf>, cx: &gpui_kit::App) -> FeedInput {
+        let hint = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).ctx_ui.view(self.term).and_then(|view| view.transcript_path.clone()));
+        FeedInput {
+            session: self.agent.as_ref().and_then(|a| a.session_id.clone()),
+            hint,
+            claude_dir: claude_dir.clone(),
+        }
+    }
+
+    /// Polls the transcript on the background executor; the UI thread only applies the result.
+    fn start_poller(&mut self, cx: &mut Context<Self>) {
+        let prev = self.snapshot.clone();
+        self.poller = Some(cx.spawn(async move |this, cx| {
+            let claude_dir = crate::chat::claude_dir();
+            let mut feed = Feed::resume(prev);
+            loop {
+                let Ok(input) = this.update(cx, |pane, cx| pane.feed_input(&claude_dir, cx)) else { break };
+                let (next, update) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let update = feed.step(&input);
+                        (feed, update)
+                    })
+                    .await;
+                feed = next;
+                if let Some(update) = update
+                    && this.update(cx, |pane, cx| pane.apply(update, cx)).is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(POLL_INTERVAL).await;
+            }
+        }));
+    }
+
+    /// Takes a new snapshot and updates the list rows it changed.
+    fn apply(&mut self, update: Update, cx: &mut Context<Self>) {
+        let total = update.snapshot.as_ref().map_or(0, |s| s.transcript.items.len());
+        if let Some(splice) = update.splice {
+            let end = splice.start + splice.old_len;
+            if end <= self.list.item_count() {
+                self.list.splice(splice.start..end, splice.new_len);
+            }
+        }
+        self.snapshot = update.snapshot;
+        if self.list.item_count() != total {
+            self.list.reset(total);
+            self.list.set_follow_mode(FollowMode::Tail);
+        }
+        cx.notify();
+    }
+
+    fn toggle_expanded(&mut self, key: &str, ix: usize, cx: &mut Context<Self>) {
+        if !self.expanded.remove(key) {
+            self.expanded.insert(key.to_string());
+        }
+        self.list.remeasure_items(ix..ix + 1);
+        cx.notify();
+    }
+
+    fn toggle_show_all(&mut self, key: &str, ix: usize, cx: &mut Context<Self>) {
+        if !self.show_all.remove(key) {
+            self.show_all.insert(key.to_string());
+        }
+        self.list.remeasure_items(ix..ix + 1);
+        cx.notify();
+    }
+
+    fn jump_to_end(&mut self, cx: &mut Context<Self>) {
+        self.list.set_follow_mode(FollowMode::Tail);
+        self.following = true;
+        cx.notify();
     }
 
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -108,7 +241,7 @@ impl ChatPane {
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         let (client, term) = (self.client.clone(), self.term);
         cx.spawn(async move |_, cx| {
-            cx.background_executor().timer(SUBMIT_DELAY).await;
+            cx.background_executor().timer(crate::view::SUBMIT_DELAY).await;
             client.send_input(term, b"\r".to_vec());
         })
         .detach();
@@ -195,29 +328,59 @@ impl ChatPane {
             .into_any_element()
     }
 
-    /// The message area. The transcript list replaces this placeholder; keep the column width.
+    /// The message area: the conversation list, or the empty state.
     fn render_body(&self, lang: Language, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::theme::palette(settings::get(cx).theme);
-        div()
-            .id(("chat-body", self.term))
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(COLUMN_W))
-                    .p(px(16.))
-                    .flex()
-                    .justify_center()
-                    .text_size(px(13.))
-                    .text_color(rgb(palette.muted))
-                    .child(tr(lang, Tr::ChatBodyPlaceholder)),
+        let count = self.snapshot.as_ref().map_or(0, |s| s.transcript.items.len());
+        let base = div().id(("chat-body", self.term)).flex_1().min_h_0().w_full().relative();
+        if count == 0 {
+            return base
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(COLUMN_W))
+                        .p(px(16.))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(13.))
+                        .text_color(rgb(palette.muted))
+                        .child(tr(lang, Tr::ChatEmpty)),
+                )
+                .into_any_element();
+        }
+        let owner = cx.weak_entity();
+        let rows = list(self.list.clone(), move |ix, _, cx| {
+            let Some(owner) = owner.upgrade() else { return div().into_any_element() };
+            let pane = owner.read(cx);
+            let Some(snap) = pane.snapshot.clone() else { return div().into_any_element() };
+            let Some(item) = snap.transcript.items.get(ix) else { return div().into_any_element() };
+            let env = RowEnv {
+                theme: cx.theme(),
+                palette: crate::theme::palette(settings::get(cx).theme),
+                lang: settings::language(cx),
+                owner: owner.downgrade(),
+                agent_state: pane.agent.as_ref().map(|a| a.state),
+                model: snap.transcript.model.as_deref(),
+                expanded: &pane.expanded,
+                show_all: &pane.show_all,
+            };
+            let turn_start = snap.turn_starts.get(ix).copied().unwrap_or(false);
+            render_row(item, ix, ix + 1 == snap.transcript.items.len(), turn_start, &env)
+        })
+        .size_full();
+        let jump = rows::show_jump(self.following, count).then(|| {
+            div().absolute().bottom(px(12.)).right(px(20.)).child(
+                Button::new(("chat-jump", self.term))
+                    .small()
+                    .icon(Icon::new(Ic::ArrowDown).size(px(12.)))
+                    .label(tr(lang, Tr::ChatJumpToEnd))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.jump_to_end(cx))),
             )
-            .into_any_element()
+        });
+        base.child(rows).children(jump).into_any_element()
     }
 
     fn render_live_strip(&self, detail: Option<String>, cx: &mut Context<Self>) -> AnyElement {
@@ -358,7 +521,9 @@ impl Render for ChatPane {
         let toolbar = self.render_toolbar(lang, cx);
         let body = self.render_body(lang, cx);
         let live = working.then(|| self.render_live_strip(detail.clone(), cx));
-        let card = waiting.then(|| self.render_permission_card(None, detail, lang, cx));
+        let snap = self.snapshot.clone();
+        let tool = snap.as_ref().and_then(|s| s.transcript.last_pending_tool()).map(|t| (t.name.as_str(), t.summary.as_str()));
+        let card = waiting.then(|| self.render_permission_card(tool, detail, lang, cx));
         let composer = self.render_composer(working, lang, cx);
         v_flex()
             .id(("chat-pane", self.term))

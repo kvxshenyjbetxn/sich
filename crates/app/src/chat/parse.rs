@@ -36,6 +36,7 @@ impl Builder {
     }
 
     /// Bumped on every change of the transcript.
+    #[allow(dead_code)] // data-layer API, covered by tests
     pub fn revision(&self) -> u64 {
         self.rev
     }

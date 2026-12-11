@@ -504,7 +504,7 @@ impl AppView {
             self.client.send_input(pointer.term, orch_watch::bracketed_paste(&pointer.text));
             let (client, term) = (self.client.clone(), pointer.term);
             cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(orch_watch::ENTER_DELAY).await;
+                cx.background_executor().timer(crate::view::SUBMIT_DELAY).await;
                 client.send_input(term, b"\r".to_vec());
             })
             .detach();
@@ -1337,6 +1337,9 @@ impl AppView {
         if mode == PaneMode::Chat {
             self.ensure_chat_pane(id, window, cx);
         }
+        if let Some(chat) = self.chat_panes.get(&id) {
+            chat.update(cx, |chat, cx| chat.set_active(mode == PaneMode::Chat, cx));
+        }
         self.activate_terminal(id, window, cx);
         if mode == PaneMode::Chat && let Some(chat) = self.chat_panes.get(&id) {
             chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
@@ -1866,7 +1869,11 @@ impl AppView {
             let id = entry.info.id;
             if let Some(chat) = self.chat_panes.get(&id) {
                 let agent = entry.info.agent.clone();
-                chat.update(cx, |chat, cx| chat.set_agent(agent, cx));
+                let active = self.pane_mode_of(entry, cx) == PaneMode::Chat;
+                chat.update(cx, |chat, cx| {
+                    chat.set_agent(agent, cx);
+                    chat.set_active(active, cx);
+                });
             } else if self.pane_mode_of(entry, cx) == PaneMode::Chat {
                 self.ensure_chat_pane(id, window, cx);
             }

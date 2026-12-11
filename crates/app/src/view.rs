@@ -34,6 +34,10 @@ use crate::shortcuts::clipboard_key;
 use crate::term_settings;
 use crate::win_caret::Caret;
 
+/// Pause between a bracketed paste and the Enter that submits it (orchestrator pointers and the
+/// chat composer): Claude Code's TUI can drop an Enter that follows a big paste too closely.
+pub const SUBMIT_DELAY: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Requests from a terminal view to the app.
 pub enum TerminalEvent {
     /// Open a file in an in-app editor tab.

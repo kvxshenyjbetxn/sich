@@ -32,6 +32,7 @@ pub(crate) enum ChatItem {
 
 impl ChatItem {
     /// Stable unique id for list rows.
+    #[allow(dead_code)] // data-layer API, covered by tests
     pub fn key(&self) -> &str {
         match self {
             ChatItem::User(m) => &m.key,

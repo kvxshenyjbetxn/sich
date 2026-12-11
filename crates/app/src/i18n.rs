@@ -774,7 +774,15 @@ pub enum Tr {
     ChatPlaceholder,
     ChatDefault,
     ChatDefaultDesc,
-    ChatBodyPlaceholder,
+    ChatEmpty,
+    ChatThinking,
+    ChatJumpToEnd,
+    ChatShowAll,
+    ChatCollapse,
+    ChatCompacted,
+    ChatInterrupted,
+    ChatHistoryTruncated,
+    ChatTodoEmpty,
 }
 
 impl Tr {
@@ -1503,7 +1511,15 @@ impl Tr {
         Tr::ChatPlaceholder,
         Tr::ChatDefault,
         Tr::ChatDefaultDesc,
-        Tr::ChatBodyPlaceholder,
+        Tr::ChatEmpty,
+        Tr::ChatThinking,
+        Tr::ChatJumpToEnd,
+        Tr::ChatShowAll,
+        Tr::ChatCollapse,
+        Tr::ChatCompacted,
+        Tr::ChatInterrupted,
+        Tr::ChatHistoryTruncated,
+        Tr::ChatTodoEmpty,
     ];
 }
 
@@ -5039,10 +5055,50 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Ru => "Терминал остаётся в каждой панели, переключаться можно в любой момент.",
             En => "The terminal stays in every pane; you can switch at any time.",
         },
-        Tr::ChatBodyPlaceholder => match lang {
-            Uk => "Повідомлення чату з'являться тут.",
-            Ru => "Сообщения чата появятся здесь.",
-            En => "Chat messages will appear here.",
+        Tr::ChatEmpty => match lang {
+            Uk => "Розмова з'явиться тут, щойно Claude запише першу репліку",
+            Ru => "Разговор появится здесь, как только Claude запишет первую реплику",
+            En => "The conversation will appear here once Claude writes its first message",
+        },
+        Tr::ChatThinking => match lang {
+            Uk => "Думав…",
+            Ru => "Думал…",
+            En => "Thought…",
+        },
+        Tr::ChatJumpToEnd => match lang {
+            Uk => "До останнього",
+            Ru => "К последнему",
+            En => "Jump to latest",
+        },
+        Tr::ChatShowAll => match lang {
+            Uk => "Показати все",
+            Ru => "Показать всё",
+            En => "Show all",
+        },
+        Tr::ChatCollapse => match lang {
+            Uk => "Згорнути",
+            Ru => "Свернуть",
+            En => "Collapse",
+        },
+        Tr::ChatCompacted => match lang {
+            Uk => "Розмову стиснуто",
+            Ru => "Разговор сжат",
+            En => "Conversation compacted",
+        },
+        Tr::ChatInterrupted => match lang {
+            Uk => "Перервано користувачем",
+            Ru => "Прервано пользователем",
+            En => "Interrupted by user",
+        },
+        Tr::ChatHistoryTruncated => match lang {
+            Uk => "Показано лише кінець розмови",
+            Ru => "Показан только конец разговора",
+            En => "Only the end of the conversation is shown",
+        },
+        Tr::ChatTodoEmpty => match lang {
+            Uk => "Список порожній",
+            Ru => "Список пуст",
+            En => "List is empty",
         },
     }
 }
