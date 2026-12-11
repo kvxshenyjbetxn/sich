@@ -419,6 +419,37 @@ fn todo_status(s: &str) -> TodoStatus {
     }
 }
 
+/// Questions of an AskUserQuestion input; entries without text are skipped, everything else is optional.
+fn parse_questions(input: &Value) -> Vec<Question> {
+    let text = |v: &Value, k: &str| {
+        v.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned)
+    };
+    input
+        .get("questions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|q| {
+            let question = text(q, "question")?;
+            let options = q
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    Some(QuestionOption { label: text(o, "label")?, description: text(o, "description") })
+                })
+                .collect();
+            Some(Question {
+                header: text(q, "header"),
+                question,
+                options,
+                multi_select: q.get("multiSelect").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
 /// One-line summary and typed detail of a tool call.
 fn tool_info(name: &str, input: &Value, cwd: Option<&Path>) -> (String, ToolDetail) {
     let s = |k: &str| input.get(k).and_then(Value::as_str).map(str::to_owned);
@@ -471,6 +502,10 @@ fn tool_info(name: &str, input: &Value, cwd: Option<&Path>) -> (String, ToolDeta
         "WebFetch" | "WebSearch" => {
             let target = s(if name == "WebFetch" { "url" } else { "query" }).unwrap_or_default();
             (sum(&target), ToolDetail::Web { target })
+        }
+        "AskUserQuestion" if !parse_questions(input).is_empty() => {
+            let questions = parse_questions(input);
+            (sum(&questions[0].question), ToolDetail::Question(questions))
         }
         _ => {
             let first = input

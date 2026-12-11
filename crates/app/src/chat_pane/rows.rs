@@ -40,6 +40,7 @@ pub fn tool_icon(detail: &ToolDetail) -> Ic {
         ToolDetail::Todo(_) => Ic::ListTodo,
         ToolDetail::Task { .. } => Ic::Bot,
         ToolDetail::Web { .. } => Ic::Globe,
+        ToolDetail::Question(_) => Ic::CircleQuestionMark,
         ToolDetail::Other { .. } => Ic::Wrench,
     }
 }
@@ -233,7 +234,37 @@ mod tests {
             Ic::Bot
         );
         assert_eq!(d(ToolDetail::Web { target: String::new() }), Ic::Globe);
+        assert_eq!(d(ToolDetail::Question(vec![])), Ic::CircleQuestionMark);
         assert_eq!(d(ToolDetail::Other { input_pretty: String::new() }), Ic::Wrench);
+    }
+
+    #[test]
+    fn chat_icons_are_embedded_assets() {
+        use crate::assets::AppAssets;
+        use gpui_kit::AssetSource as _;
+        let details = [
+            ToolDetail::Bash { command: String::new(), description: None },
+            ToolDetail::Edit { path: String::new(), diff: vec![] },
+            ToolDetail::Write { path: String::new(), lines: 0 },
+            ToolDetail::Read { path: String::new() },
+            ToolDetail::Search { pattern: String::new(), path: None },
+            ToolDetail::Todo(vec![]),
+            ToolDetail::Task { agent_type: None, description: String::new(), prompt: String::new() },
+            ToolDetail::Web { target: String::new() },
+            ToolDetail::Question(vec![]),
+            ToolDetail::Other { input_pretty: String::new() },
+        ];
+        let mut icons: Vec<Ic> = details.iter().map(tool_icon).collect();
+        // Icons used directly by the chat pane renderers.
+        icons.extend([
+            Ic::ChevronDown, Ic::ChevronRight, Ic::LoaderCircle, Ic::Check, Ic::CircleX, Ic::ArrowUp,
+            Ic::ArrowDown, Ic::SquareTerminal,
+        ]);
+        for icon in icons {
+            let path = icon.path();
+            let svg = AppAssets.load(&path).unwrap().unwrap_or_else(|| panic!("{path} is not embedded"));
+            assert!(!svg.is_empty(), "{path}");
+        }
     }
 
     #[test]

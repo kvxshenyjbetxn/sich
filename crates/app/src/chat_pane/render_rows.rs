@@ -196,8 +196,13 @@ fn tool_card(t: &ToolCall, ix: usize, env: &RowEnv) -> AnyElement {
     let theme = env.theme;
     let palette = env.palette;
     let is_todo = matches!(t.detail, ToolDetail::Todo(_));
+    let is_question = matches!(t.detail, ToolDetail::Question(_));
     let open = is_todo || env.expanded.contains(&t.key);
     let status = tool_status(t, env.agent_state);
+    let summary = match (&t.result, is_question) {
+        (Some(r), true) if !r.text.trim().is_empty() => crate::agent_history::text::one_line(&r.text, 160),
+        _ => t.summary.clone(),
+    };
     let key = t.key.clone();
     let owner = env.owner.clone();
     let header = h_flex()
@@ -228,7 +233,7 @@ fn tool_card(t: &ToolCall, ix: usize, env: &RowEnv) -> AnyElement {
                 .truncate()
                 .text_size(px(12.))
                 .text_color(rgb(palette.muted))
-                .child(t.summary.clone()),
+                .child(summary),
         )
         .children(status_element(status, ix, env));
     let mut card = v_flex()
@@ -309,6 +314,26 @@ fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
             muted_line(prompt.clone(), env).line_clamp(12).into_any_element(),
         ],
         ToolDetail::Web { target } => vec![muted_line(target.clone(), env).into_any_element()],
+        ToolDetail::Question(questions) => questions
+            .iter()
+            .map(|q| {
+                let options = q.options.iter().enumerate().map(|(i, o)| {
+                    muted_line(
+                        match &o.description {
+                            Some(d) => format!("{}. {} \u{2014} {d}", i + 1, o.label),
+                            None => format!("{}. {}", i + 1, o.label),
+                        },
+                        env,
+                    )
+                });
+                v_flex()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(div().w_full().text_size(px(12.)).text_color(env.theme.foreground).child(q.question.clone()))
+                    .children(options)
+                    .into_any_element()
+            })
+            .collect(),
         ToolDetail::Other { input_pretty } => {
             if input_pretty.trim().is_empty() {
                 Vec::new()

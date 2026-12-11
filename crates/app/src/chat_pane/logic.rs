@@ -3,6 +3,8 @@
 
 use sich_proto::{AgentKind, AgentStatus};
 
+use crate::chat::Question;
+
 /// What a terminal pane shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PaneMode {
@@ -47,6 +49,28 @@ pub fn permission_keys(choice: PermissionChoice) -> &'static [u8] {
         PermissionChoice::Allow => b"1",
         PermissionChoice::Deny => b"\x1b",
     }
+}
+
+/// How a question card can be answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuestionMode {
+    /// One digit key selects and submits an option.
+    Buttons,
+    /// Multi-question, multi-select or too many options: answer in the terminal.
+    TerminalOnly,
+}
+
+pub fn question_mode(questions: &[Question]) -> QuestionMode {
+    match questions {
+        [q] if !q.multi_select && q.options.len() <= 9 => QuestionMode::Buttons,
+        _ => QuestionMode::TerminalOnly,
+    }
+}
+
+/// The digit key that picks option `n` (1-based) in Claude Code's question menu.
+pub fn option_key(n: usize) -> Option<&'static [u8]> {
+    const KEYS: [&[u8]; 9] = [b"1", b"2", b"3", b"4", b"5", b"6", b"7", b"8", b"9"];
+    n.checked_sub(1).and_then(|i| KEYS.get(i).copied())
 }
 
 /// Esc interrupts a running Claude turn.
@@ -131,6 +155,35 @@ mod tests {
         assert_eq!(permission_keys(PermissionChoice::Allow), b"1");
         assert_eq!(permission_keys(PermissionChoice::Deny), b"\x1b");
         assert_eq!(interrupt_bytes(), b"\x1b");
+    }
+
+    fn question(multi: bool, options: usize) -> Question {
+        Question {
+            header: None,
+            question: "q".into(),
+            options: (0..options)
+                .map(|i| crate::chat::QuestionOption { label: i.to_string(), description: None })
+                .collect(),
+            multi_select: multi,
+        }
+    }
+
+    #[test]
+    fn question_mode_is_safe_only_for_one_single_select_question() {
+        assert_eq!(question_mode(&[question(false, 3)]), QuestionMode::Buttons);
+        assert_eq!(question_mode(&[question(false, 9)]), QuestionMode::Buttons);
+        assert_eq!(question_mode(&[question(false, 10)]), QuestionMode::TerminalOnly);
+        assert_eq!(question_mode(&[question(true, 3)]), QuestionMode::TerminalOnly);
+        assert_eq!(question_mode(&[question(false, 2), question(false, 2)]), QuestionMode::TerminalOnly);
+        assert_eq!(question_mode(&[]), QuestionMode::TerminalOnly);
+    }
+
+    #[test]
+    fn option_keys_are_digits_1_to_9() {
+        assert_eq!(option_key(0), None);
+        assert_eq!(option_key(1), Some(&b"1"[..]));
+        assert_eq!(option_key(9), Some(&b"9"[..]));
+        assert_eq!(option_key(10), None);
     }
 
     #[test]

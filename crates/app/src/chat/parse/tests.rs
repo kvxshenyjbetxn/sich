@@ -409,3 +409,45 @@ fn truncated_head_notice_goes_first_and_keeps_tool_index() {
     assert_eq!(t.items.len(), 2);
     assert!(matches!(&t.items[1], ChatItem::Tool(tc) if !tc.pending()));
 }
+
+#[test]
+fn ask_user_question_full_input() {
+    let input = json!({"questions": [{
+        "question": "Tea or coffee?", "header": "Drink", "multiSelect": false,
+        "options": [{"label": "Tea", "description": "hot leaves"}, {"label": "Coffee"}]
+    }]});
+    let t = build(&[tool_use("a1", "t1", "AskUserQuestion", input)]);
+    let tc = only_tool(&t);
+    assert_eq!(tc.summary, "Tea or coffee?");
+    let ToolDetail::Question(qs) = &tc.detail else { panic!("{:?}", tc.detail) };
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].header.as_deref(), Some("Drink"));
+    assert!(!qs[0].multi_select);
+    assert_eq!(qs[0].options.len(), 2);
+    assert_eq!(qs[0].options[0].description.as_deref(), Some("hot leaves"));
+    assert_eq!(qs[0].options[1], QuestionOption { label: "Coffee".into(), description: None });
+}
+
+#[test]
+fn ask_user_question_missing_fields_and_multi_select() {
+    let input = json!({"questions": [
+        {"question": "Pick many", "multiSelect": true, "options": [{"label": "A"}, {"description": "no label"}]},
+        {"header": "no text"},
+        {"question": "Bare"}
+    ]});
+    let t = build(&[tool_use("a1", "t1", "AskUserQuestion", input)]);
+    let ToolDetail::Question(qs) = &only_tool(&t).detail else { panic!() };
+    assert_eq!(qs.len(), 2);
+    assert!(qs[0].multi_select);
+    assert_eq!(qs[0].options.len(), 1);
+    assert_eq!(qs[0].header, None);
+    assert!(qs[1].options.is_empty() && !qs[1].multi_select);
+}
+
+#[test]
+fn ask_user_question_malformed_falls_back_to_other() {
+    for input in [json!({}), json!({"questions": "x"}), json!({"questions": [{"header": "h"}]}), json!(null)] {
+        let t = build(&[tool_use("a1", "t1", "AskUserQuestion", input)]);
+        assert!(matches!(only_tool(&t).detail, ToolDetail::Other { .. }));
+    }
+}

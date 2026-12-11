@@ -51,6 +51,11 @@ gpui_kit::assets::icon_assets!(ExtraIcons, [
     Tag,
     GitFork,
     BookMarked,
+    FilePen,
+    FilePlus,
+    ListTodo,
+    Wrench,
+    CircleQuestionMark,
 ]);
 
 /// Agent icons (single-color SVGs, tinted at render time): `(asset path, bytes)`.

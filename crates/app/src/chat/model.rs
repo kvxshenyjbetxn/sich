@@ -99,8 +99,24 @@ pub(crate) enum ToolDetail {
     Task { agent_type: Option<String>, description: String, prompt: String },
     /// WebFetch url / WebSearch query.
     Web { target: String },
+    /// AskUserQuestion.
+    Question(Vec<Question>),
     /// Pretty JSON of the input, capped at 4000 chars.
     Other { input_pretty: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Question {
+    pub header: Option<String>,
+    pub question: String,
+    pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct QuestionOption {
+    pub label: String,
+    pub description: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

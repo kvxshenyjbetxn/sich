@@ -27,6 +27,7 @@ use sich_proto::{AgentKind, AgentStatus, TermId};
 use crate::agent_badge::{BadgeKind, agent_icon_element, badge_color, badge_for, sidebar_model};
 use crate::app_view::AppView;
 use crate::daemon_client::DaemonPool;
+use crate::chat::{Question, ToolDetail};
 use crate::i18n::{Language, Tr, tr};
 use crate::settings;
 use crate::spin::Spin;
@@ -39,6 +40,7 @@ pub use logic::{
     ComposerAction, PaneMode, PermissionChoice, chat_available, composer_action, effective_mode, interrupt_bytes,
     permission_keys, should_send,
 };
+use logic::{QuestionMode, option_key, question_mode};
 
 /// Width of the centered content column (messages and composer).
 const COLUMN_W: f32 = 760.;
@@ -254,6 +256,13 @@ impl ChatPane {
 
     fn answer(&self, choice: PermissionChoice) {
         self.client.send_input(self.term, permission_keys(choice).to_vec());
+    }
+
+    /// Sends the digit key of option `n` (1-based); Claude Code selects and submits at once.
+    fn pick_option(&self, n: usize) {
+        if let Some(key) = option_key(n) {
+            self.client.send_input(self.term, key.to_vec());
+        }
     }
 
     fn interrupt(&self) {
@@ -476,6 +485,78 @@ impl ChatPane {
             .into_any_element()
     }
 
+    /// Warning card shown while Claude asks a question (AskUserQuestion).
+    fn render_question_card(&self, questions: &[Question], lang: Language, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let term = self.term;
+        let mode = question_mode(questions);
+        let mut card = v_flex()
+            .w_full()
+            .max_w(px(COLUMN_W))
+            .gap_2()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(theme.background.blend(theme.warning.opacity(0.12)))
+            .border_1()
+            .border_color(theme.warning.opacity(0.35))
+            .child(div().text_size(px(13.)).text_color(theme.foreground).child(tr(lang, Tr::ChatClaudeAsks)));
+        for (qi, q) in questions.iter().enumerate() {
+            let mut block = v_flex().w_full().gap_1();
+            if let Some(header) = &q.header {
+                block = block.child(
+                    div().text_size(px(11.)).text_color(theme.muted_foreground).child(header.to_uppercase()),
+                );
+            }
+            block = block.child(div().text_size(px(13.)).text_color(theme.foreground).child(q.question.clone()));
+            if mode == QuestionMode::TerminalOnly || qi > 0 {
+                block = block.children(q.options.iter().enumerate().map(|(i, o)| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .child(match &o.description {
+                            Some(d) => format!("{}. {} \u{2014} {d}", i + 1, o.label),
+                            None => format!("{}. {}", i + 1, o.label),
+                        })
+                }));
+            } else {
+                block = block.child(v_flex().w_full().gap_1().children(q.options.iter().enumerate().map(|(i, o)| {
+                    let n = i + 1;
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Button::new(("chat-question-option", term as usize * 16 + n))
+                                .ghost()
+                                .small()
+                                .label(format!("{n}. {}", o.label))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, _| this.pick_option(n))),
+                        )
+                        .children(o.description.clone().map(|d| {
+                            div().min_w_0().text_size(px(11.5)).text_color(theme.muted_foreground).child(d)
+                        }))
+                })));
+            }
+            card = card.child(block);
+        }
+        let mut actions = h_flex().gap_2().flex_wrap();
+        let terminal_label = if mode == QuestionMode::Buttons { Tr::ChatOther } else { Tr::ChatAnswerInTerminal };
+        actions = actions.child(
+            Button::new(("chat-question-terminal", term))
+                .ghost()
+                .small()
+                .label(tr(lang, terminal_label))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.switch_to_terminal(window, cx))),
+        );
+        actions = actions.child(
+            Button::new(("chat-question-cancel", term))
+                .ghost()
+                .small()
+                .label(tr(lang, Tr::ChatCancel))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.answer(PermissionChoice::Deny))),
+        );
+        card.child(actions).into_any_element()
+    }
+
     fn render_composer(&self, working: bool, lang: Language, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::theme::palette(settings::get(cx).theme);
         let term = self.term;
@@ -527,7 +608,14 @@ impl Render for ChatPane {
         let live = working.then(|| self.render_live_strip(detail.clone(), cx));
         let snap = self.snapshot.clone();
         let tool = snap.as_ref().and_then(|s| s.transcript.last_pending_tool()).map(|t| (t.name.as_str(), t.summary.as_str()));
-        let card = waiting.then(|| self.render_permission_card(tool, detail, lang, cx));
+        let questions = snap.as_ref().and_then(|s| match s.transcript.last_pending_tool().map(|t| &t.detail) {
+            Some(ToolDetail::Question(qs)) => Some(qs.clone()),
+            _ => None,
+        });
+        let card = waiting.then(|| match &questions {
+            Some(qs) => self.render_question_card(qs, lang, cx),
+            None => self.render_permission_card(tool, detail, lang, cx),
+        });
         let composer = self.render_composer(working, lang, cx);
         v_flex()
             .id(("chat-pane", self.term))
