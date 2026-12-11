@@ -223,9 +223,13 @@ impl ChatPane {
         self.input.read(cx).focus_handle(cx).focus(window, cx);
     }
 
+    /// Deferred: `set_pane_mode` updates this pane again, which would be a double lease (panic)
+    /// while our own click handler still holds it.
     fn switch_to_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let term = self.term;
-        let _ = self.app.update(cx, |app, cx| app.set_pane_mode(term, PaneMode::Terminal, window, cx));
+        let (term, app) = (self.term, self.app.clone());
+        window.defer(cx, move |window, cx| {
+            let _ = app.update(cx, |app, cx| app.set_pane_mode(term, PaneMode::Terminal, window, cx));
+        });
     }
 
     /// Types the composer text into the terminal like a paste followed by Enter.
