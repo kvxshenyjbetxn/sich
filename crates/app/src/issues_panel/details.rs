@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -19,7 +19,7 @@ use sich_git::forge::{IssueDetails, IssueEdit, LinkedPr};
 use super::format;
 use super::list::{PURPLE, label_pill, state_look};
 use super::picker::{self, Kind};
-use super::{IssuesPanel, muted_line, tool_button};
+use super::{IssuesPanel, error_notice, muted_line, send_menu, tool_button};
 use crate::gh_markdown::{self, GhLinkCtx};
 use crate::i18n::{Language, Tr, tr};
 use crate::issues_store::{AgentMode, IssuesCtx, LoadError, Op, RepoState};
@@ -249,16 +249,7 @@ impl IssuesPanel {
                     .child(div().text_size(px(11.)).child(tr(lang, Tr::PrSendToAgent)))
                     .child(Icon::new(Ic::ChevronDown).size(px(11.))),
             )
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for (mode, label) in [(AgentMode::Paste, Tr::IssuesSendPaste), (AgentMode::Worktree, Tr::IssuesSendWorktree)] {
-                    let panel = panel.clone();
-                    menu = menu.item(PopupMenuItem::new(tr(lang, label)).on_click(move |_, _, cx| {
-                        let _ = panel.update(cx, |this, cx| this.send_to_agent(number, mode, cx));
-                    }));
-                }
-                menu
-            });
+            .dropdown_menu(move |menu, _, _| send_menu(menu, number, lang, &panel));
         let (edit_title, edit_body) = (summary.title.clone(), details.body.clone());
         let actions = h_flex()
             .gap_0p5()
@@ -276,24 +267,7 @@ impl IssuesPanel {
                 )))
             });
 
-        let notice = state.action_error.as_ref().map(|message| {
-            h_flex()
-                .items_start()
-                .gap_1()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .line_clamp(4)
-                        .text_size(px(11.))
-                        .text_color(theme.red)
-                        .child(message.lines().take(4).collect::<Vec<_>>().join("\n")),
-                )
-                .child(
-                    tool_button("issue-dismiss", Ic::Close, tr(lang, Tr::GitDismiss))
-                        .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.dismiss_error(cx)))),
-                )
-        });
+        let notice = error_notice(state, lang, cx);
         let locked = details
             .locked
             .then(|| div().text_size(px(11.)).text_color(theme.warning).child(tr(lang, Tr::IssuesLocked)));

@@ -4,15 +4,15 @@ use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, ParentElement as _,
+    AnyElement, Context, Hsla, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px, rgb,
 };
 use sich_git::forge::{IssueLabel, IssueSort, IssueStateFilter, IssueSummary};
 
 use super::format::{self, StateKind};
-use super::{IssuesPanel, muted_line, tool_button};
+use super::{IssuesPanel, error_notice, muted_line, send_menu, tool_button};
 use crate::i18n::{Language, Tr, tr};
 use crate::issues_store::{IssuesCtx, LoadError, RepoState, Side};
 use crate::sidebar::now_unix_ms;
@@ -77,6 +77,7 @@ impl IssuesPanel {
             .min_h_0()
             .child(self.toolbar(state, lang, cx))
             .children(banner)
+            .children(error_notice(state, lang, cx).map(|notice| notice.px_2().py_1()))
             .child(
                 div()
                     .id("issues-list-scroll")
@@ -232,12 +233,12 @@ impl IssuesPanel {
         });
         let _ = ctx;
         v_flex()
-            .children(list.items.iter().map(|issue| self.row(issue, lang, now, cx)))
+            .children(list.items.iter().map(|issue| self.row(issue, state, lang, now, cx)))
             .children(more)
             .into_any_element()
     }
 
-    fn row(&self, issue: &IssueSummary, lang: Language, now: u64, cx: &Context<Self>) -> AnyElement {
+    fn row(&self, issue: &IssueSummary, state: &RepoState, lang: Language, now: u64, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (icon, color) = state_look(format::state_kind(issue.state, issue.state_reason), theme);
         let number = issue.number;
@@ -271,6 +272,7 @@ impl IssuesPanel {
                 .child(Icon::new(Ic::Milestone).size(px(11.)).flex_shrink_0())
                 .child(div().min_w_0().truncate().child(title.clone()))
         });
+        let panel = cx.weak_entity();
         h_flex()
             .id(("issue-row", number as usize))
             .gap_2()
@@ -300,6 +302,24 @@ impl IssuesPanel {
                     .children(comments)
                     .children(assignees)
                     .children(milestone),
+            )
+            .child(
+                // A click or press here must not reach the row (which would open the issue).
+                div()
+                    .id(("issue-row-send-wrap", number as usize))
+                    .flex_shrink_0()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Button::new(("issue-row-send", number as usize))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Ic::Send).size(px(12.)).text_color(theme.muted_foreground))
+                            .tooltip(tr(lang, Tr::PrSendToAgent))
+                            .loading(state.sending == Some(number))
+                            .disabled(state.busy)
+                            .dropdown_menu(move |menu, _, _| send_menu(menu, number, lang, &panel)),
+                    ),
             )
             .into_any_element()
     }

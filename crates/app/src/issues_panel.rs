@@ -17,12 +17,13 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
+    KeyDownEvent, ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use sich_git::forge::{IssueStateFilter, IssueSort};
 
 use crate::i18n::{Language, Tr, tr};
-use crate::issues_store::{IssuesStore, Query, RepoKey, ViewMode, repo_key};
+use crate::issues_store::{AgentMode, IssuesStore, Query, RepoKey, RepoState, ViewMode, repo_key};
 use crate::settings;
 
 const GH_SITE: &str = "https://cli.github.com";
@@ -58,6 +59,47 @@ pub(crate) struct IssuesPanel {
 /// An icon-only button with a 24x24 px hit area (`small` icon buttons) and a hover background.
 pub(super) fn tool_button(id: impl Into<gpui_kit::ElementId>, icon: Ic, label: &'static str) -> Button {
     Button::new(id).ghost().small().icon(Icon::new(icon)).tooltip(label)
+}
+
+/// The "send to agent" dropdown menu (paste / new worktree), shared by the list rows and the
+/// issue view so the two buttons cannot diverge.
+pub(super) fn send_menu(menu: PopupMenu, number: u64, lang: Language, panel: &WeakEntity<IssuesPanel>) -> PopupMenu {
+    let mut menu = menu;
+    for (mode, label) in [(AgentMode::Paste, Tr::IssuesSendPaste), (AgentMode::Worktree, Tr::IssuesSendWorktree)] {
+        let panel = panel.clone();
+        menu = menu.item(PopupMenuItem::new(tr(lang, label)).on_click(move |_, _, cx| {
+            let _ = panel.update(cx, |this, cx| this.send_to_agent(number, mode, cx));
+        }));
+    }
+    menu
+}
+
+/// The action error (red, up to 4 lines) with a dismiss button, shared by the list and the issue
+/// view. `None` when there is nothing to show.
+pub(super) fn error_notice(
+    state: &RepoState,
+    lang: Language,
+    cx: &Context<IssuesPanel>,
+) -> Option<gpui_kit::Div> {
+    let theme = cx.theme();
+    state.action_error.as_ref().map(|message| {
+        h_flex()
+            .items_start()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .line_clamp(4)
+                    .text_size(px(11.))
+                    .text_color(theme.red)
+                    .child(message.lines().take(4).collect::<Vec<_>>().join("\n")),
+            )
+            .child(
+                tool_button("issue-dismiss", Ic::Close, tr(lang, Tr::GitDismiss))
+                    .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |store, cx| store.dismiss_error(cx)))),
+            )
+    })
 }
 
 /// A small muted line of text.

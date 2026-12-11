@@ -461,6 +461,8 @@ pub(crate) struct RepoState {
     pub details: HashMap<u64, DetailsSlot>,
     /// A change is running; the composer and the actions are disabled.
     pub busy: bool,
+    /// The issue being sent to an agent (shown as a spinner on its list row); implies `busy`.
+    pub sending: Option<u64>,
     pub action_error: Option<String>,
 }
 
@@ -508,10 +510,31 @@ impl RepoState {
         true
     }
 
+    /// Starts sending issue `number` to an agent. `false` while another action runs.
+    pub(crate) fn begin_send(&mut self, number: u64) -> bool {
+        if self.busy {
+            return false;
+        }
+        self.busy = true;
+        self.sending = Some(number);
+        self.action_error = None;
+        true
+    }
+
+    /// The send finished; a failure is reported through `action_error`.
+    pub(crate) fn finish_send(&mut self, error: Option<String>) {
+        self.busy = false;
+        self.sending = None;
+        if error.is_some() {
+            self.action_error = error;
+        }
+    }
+
     /// A change finished: the cached details and the list are stale in every case (a failed
     /// one may have half-applied, e.g. a comment posted before the close failed).
     pub(crate) fn finish_op(&mut self, number: u64, result: &Result<(), String>, changes_list: bool) {
         self.busy = false;
+        self.sending = None;
         self.action_error = result.as_ref().err().cloned();
         if let Some(slot) = self.details.get_mut(&number) {
             slot.mark_stale();
@@ -801,6 +824,45 @@ mod tests {
         assert!(repo.list.due(now, Due::Poll), "the list row is read again");
         // The cached details stay visible meanwhile.
         assert!(repo.details[&1].data.is_some());
+    }
+
+    #[test]
+    fn send_marks_the_issue_and_clears_on_success() {
+        let mut repo = RepoState::default();
+        repo.action_error = Some("old".into());
+        assert!(repo.begin_send(7));
+        assert!(repo.busy);
+        assert_eq!(repo.sending, Some(7));
+        assert!(repo.action_error.is_none());
+        repo.finish_send(None);
+        assert!(!repo.busy);
+        assert_eq!(repo.sending, None);
+        assert!(repo.action_error.is_none());
+    }
+
+    #[test]
+    fn send_error_is_kept_and_clears_sending() {
+        let mut repo = RepoState::default();
+        assert!(repo.begin_send(3));
+        repo.finish_send(Some("no agent".into()));
+        assert!(!repo.busy);
+        assert_eq!(repo.sending, None);
+        assert_eq!(repo.action_error.as_deref(), Some("no agent"));
+    }
+
+    #[test]
+    fn send_is_ignored_while_busy() {
+        let mut repo = RepoState::default();
+        assert!(repo.begin_send(1));
+        assert!(!repo.begin_send(2), "one action at a time");
+        assert_eq!(repo.sending, Some(1));
+        repo.finish_send(None);
+
+        assert!(repo.begin_op(5));
+        assert!(!repo.begin_send(2), "a running change blocks sending");
+        assert_eq!(repo.sending, None);
+        repo.finish_op(5, &Ok(()), false);
+        assert!(repo.begin_send(2));
     }
 
     #[test]

@@ -432,11 +432,9 @@ impl IssuesStore {
         let Some(ctx) = self.ctx.clone() else { return };
         let key = ctx.key();
         let state = self.state_mut(&key);
-        if state.busy {
+        if !state.begin_send(number) {
             return;
         }
-        state.busy = true;
-        state.action_error = None;
         let cached = state.details.get(&number).and_then(|slot| slot.data.clone());
         let job_ctx = ctx.clone();
         let job = cx.background_spawn(async move {
@@ -455,7 +453,7 @@ impl IssuesStore {
             let result = job.await;
             let _ = store.update(cx, |store, cx| {
                 let lang = settings::language(cx);
-                store.state_mut(&key).busy = false;
+                let mut failure = None;
                 match result {
                     Ok((line, title)) => match mode {
                         AgentMode::Paste => cx.emit(IssuesEvent::Paste { worktree: ctx.worktree.clone(), text: line }),
@@ -467,15 +465,15 @@ impl IssuesStore {
                         }),
                     },
                     Err(error) => {
-                        let message = match error {
+                        failure = Some(match error {
                             AgentError::Fetch(message) => message,
                             AgentError::Write(message) => {
                                 tr(lang, Tr::IssuesAgentWriteFailed).replace("{error}", &message)
                             }
-                        };
-                        store.state_mut(&key).action_error = Some(message);
+                        });
                     }
                 }
+                store.state_mut(&key).finish_send(failure);
                 cx.notify();
             });
         })
