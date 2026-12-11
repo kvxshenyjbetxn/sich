@@ -2,6 +2,8 @@
 //! inline so the typed text is never lost; on success the new issue opens in the tab.
 
 use std::cell::Cell;
+use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Ic;
@@ -9,15 +11,16 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb,
+    App, AppContext as _, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, Focusable as _, Hsla, Image,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, rgb,
 };
-use sich_git::forge::NewIssue;
+use sich_git::forge::{NewIssue, image_content_type};
 
 use super::IssuesPanel;
 use super::picker::{self, Candidate, Kind, PickerView};
 use crate::i18n::{Tr, tr};
 use crate::issues_store::{IssuesCtx, IssuesStore};
+use crate::paste_image;
 use crate::settings;
 
 /// The values chosen so far; pure so the toggling rules can be tested.
@@ -75,6 +78,80 @@ pub(super) fn build_new_issue(title: &str, body: &str, choices: &Choices) -> Opt
     })
 }
 
+/// The placeholder text shown while image number `n` of the dialog uploads.
+fn placeholder_text(n: usize) -> String {
+    format!("![Uploading image-{n}…]()")
+}
+
+/// The image files among `paths` (by extension), in order.
+fn image_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths.iter().filter(|path| image_content_type(path).is_some()).cloned().collect()
+}
+
+/// What to insert for `placeholder` when `before` is the text before the cursor: on its own line.
+fn insertion_text(before: &str, placeholder: &str) -> String {
+    let lead = if before.is_empty() || before.ends_with('\n') { "" } else { "\n" };
+    format!("{lead}{placeholder}\n")
+}
+
+/// Byte range of the first `placeholder` in `body`, or `None` when the user deleted it.
+fn placeholder_range(body: &str, placeholder: &str) -> Option<Range<usize>> {
+    let start = body.find(placeholder)?;
+    Some(start..start + placeholder.len())
+}
+
+/// Where byte `offset` lands after `range` is replaced by `new_len` bytes: offsets before the
+/// range stay, offsets after it shift, offsets inside it move to the end of the replacement.
+fn shift_offset(offset: usize, range: &Range<usize>, new_len: usize) -> usize {
+    if offset <= range.start {
+        offset
+    } else if offset >= range.end {
+        offset - range.len() + new_len
+    } else {
+        range.start + new_len
+    }
+}
+
+/// The image files a paste carries; a clipboard bitmap is saved first. Empty means the paste
+/// is not ours and the default text paste applies.
+fn pasted_image_files(item: &ClipboardItem) -> Vec<PathBuf> {
+    match classify_clipboard(item.entries()) {
+        PastedImages::Clipboard(image) => {
+            paste_image::save(image, &paste_image::paste_dir().join("issues"), paste_image::now_ms())
+                .map(|path| vec![path])
+                .unwrap_or_default()
+        }
+        PastedImages::Files(paths) => paths,
+        PastedImages::None => Vec::new(),
+    }
+}
+
+/// The images carried by a paste.
+#[derive(Debug)]
+enum PastedImages<'a> {
+    /// A clipboard bitmap (no text or files alongside it).
+    Clipboard(&'a Image),
+    /// Copied image files (non-image files are ignored).
+    Files(Vec<PathBuf>),
+    /// Nothing to attach: the default text paste applies.
+    None,
+}
+
+fn classify_clipboard(entries: &[ClipboardEntry]) -> PastedImages<'_> {
+    if let Some(image) = paste_image::pick_image(entries) {
+        return PastedImages::Clipboard(image);
+    }
+    let files: Vec<PathBuf> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            ClipboardEntry::ExternalPaths(paths) => Some(image_paths(paths.paths())),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    if files.is_empty() { PastedImages::None } else { PastedImages::Files(files) }
+}
+
 impl IssuesPanel {
     pub(super) fn open_new_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ctx) = self.store.read(cx).ctx().cloned() else { return };
@@ -104,6 +181,12 @@ struct NewIssueDialog {
     picking: Option<(Kind, Entity<PickerView>)>,
     submitting: bool,
     error: Option<String>,
+    /// A non-blocking note (e.g. an image fell back to its local path).
+    notice: Option<String>,
+    /// Images being uploaded; submitting waits for them.
+    uploading: usize,
+    /// Numbers the upload placeholders of this dialog.
+    image_counter: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -133,6 +216,9 @@ impl NewIssueDialog {
             picking: None,
             submitting: false,
             error: None,
+            notice: None,
+            uploading: 0,
+            image_counter: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -155,7 +241,7 @@ impl NewIssueDialog {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.submitting {
+        if self.submitting || self.uploading > 0 {
             return;
         }
         let title = self.title.read(cx).value().to_string();
@@ -176,6 +262,59 @@ impl NewIssueDialog {
                     Ok(_) => window.close_dialog(cx),
                     Err(error) => this.error = Some(error),
                 }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn on_drop(&mut self, paths: &[PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        for path in image_paths(paths) {
+            self.attach_image(path, window, cx);
+        }
+    }
+
+    /// Inserts an upload placeholder at the cursor and swaps it for the image markdown (or the
+    /// local path when the upload fails) once the upload finishes.
+    fn attach_image(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.image_counter += 1;
+        let placeholder = placeholder_text(self.image_counter);
+        let text = {
+            let state = self.body.read(cx);
+            let value = state.value();
+            insertion_text(value.get(..state.cursor()).unwrap_or(""), &placeholder)
+        };
+        self.body.update(cx, |state, cx| state.insert(text, window, cx));
+        self.uploading += 1;
+        self.notice = None;
+        let (sender, receiver) = futures::channel::oneshot::channel::<Result<String, String>>();
+        let done: crate::issues_store::Done<String> = Box::new(move |result, _| {
+            let _ = sender.send(result);
+        });
+        let upload_path = path.clone();
+        self.store.update(cx, |store, cx| store.upload_image(upload_path, done, cx));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = receiver.await.unwrap_or_else(|_| Err(String::new()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.uploading = this.uploading.saturating_sub(1);
+                let replacement = match result {
+                    Ok(url) => format!("![image]({url})"),
+                    Err(error) => {
+                        let lang = settings::language(cx);
+                        this.notice = Some(format!("{}: {error}", tr(lang, Tr::IssuesImageUploadFailed)));
+                        paste_image::path_text(&path)
+                    }
+                };
+                // Edit in place (not `set_value`) so the caret, scroll and undo history survive.
+                this.body.update(cx, |state, cx| {
+                    let Some(range) = placeholder_range(&state.value(), &placeholder) else { return };
+                    let (selected, reversed) = (state.selected_range(), state.is_selection_reversed());
+                    state.set_selected_range(range.clone(), cx);
+                    state.replace(replacement.clone(), window, cx);
+                    let shift = |offset| shift_offset(offset, &range, replacement.len());
+                    state.set_selected_range_with_direction(shift(selected.start)..shift(selected.end), reversed, cx);
+                });
                 cx.notify();
             });
         })
@@ -231,19 +370,44 @@ impl Render for NewIssueDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let lang = settings::language(cx);
         let theme = cx.theme().clone();
-        let can_submit = !self.submitting && !self.title.read(cx).value().trim().is_empty();
+        let busy = self.submitting || self.uploading > 0;
+        let can_submit = !busy && !self.title.read(cx).value().trim().is_empty();
         let _ = Hsla::from(rgb(0));
+        let this = cx.weak_entity();
         let picker = self.picking.as_ref().map(|(_, view)| view.clone());
         v_flex()
             .gap_2()
             .child(Input::new(&self.title))
-            .child(Textarea::new(&self.body))
+            .child(
+                div()
+                    .w_full()
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        this.on_drop(paths.paths(), window, cx)
+                    }))
+                    .child(Textarea::new(&self.body).on_paste(move |item, window, cx: &mut App| {
+                        let paths = pasted_image_files(item);
+                        if paths.is_empty() {
+                            return false;
+                        }
+                        let this = this.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = this.update(cx, |this, cx| this.on_drop(&paths, window, cx));
+                        });
+                        true
+                    })),
+            )
             .child(self.section(Kind::Label, Tr::IssuesLabels, cx))
             .child(self.section(Kind::Assignee, Tr::IssuesAssignees, cx))
             .child(self.section(Kind::Milestone, Tr::IssuesMilestone, cx))
             .children(picker.map(|view| div().p_1().rounded(px(6.)).border_1().border_color(theme.border).child(view)))
             .children(self.error.as_ref().map(|error| {
                 div().text_size(px(11.)).text_color(theme.red).line_clamp(4).child(error.clone())
+            }))
+            .children((self.uploading > 0).then(|| {
+                div().text_size(px(11.)).text_color(theme.muted_foreground).child(tr(lang, Tr::IssuesImageUploading))
+            }))
+            .children(self.notice.as_ref().map(|notice| {
+                div().text_size(px(11.)).text_color(theme.muted_foreground).line_clamp(4).child(notice.clone())
             }))
             .child(
                 h_flex()
@@ -256,7 +420,7 @@ impl Render for NewIssueDialog {
                         Button::new("issue-new-create")
                             .primary()
                             .small()
-                            .loading(self.submitting)
+                            .loading(busy)
                             .disabled(!can_submit)
                             .label(tr(lang, Tr::Create))
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
@@ -300,5 +464,75 @@ mod tests {
         choices.remove(Kind::Milestone, "b");
         choices.remove(Kind::Label, "bug");
         assert_eq!(choices, Choices::default());
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    fn png() -> Image {
+        Image { format: gpui_kit::ImageFormat::Png, bytes: vec![1], id: 1 }
+    }
+
+    fn files(names: &[&str]) -> ClipboardEntry {
+        ClipboardEntry::ExternalPaths(ExternalPaths(paths(names).into_iter().collect()))
+    }
+
+    #[test]
+    fn placeholder_is_numbered() {
+        assert_eq!(placeholder_text(3), "![Uploading image-3…]()");
+        assert_ne!(placeholder_text(1), placeholder_text(2));
+    }
+
+    #[test]
+    fn only_image_files_are_kept() {
+        let all = paths(&["a.png", "b.TXT", "c.JPG", "d", "e.svg", "f.webp"]);
+        assert_eq!(image_paths(&all), paths(&["a.png", "c.JPG", "f.webp"]));
+        assert!(image_paths(&paths(&["x.pdf"])).is_empty());
+        assert!(image_paths(&[]).is_empty());
+    }
+
+    #[test]
+    fn insertion_goes_on_its_own_line() {
+        assert_eq!(insertion_text("", "P"), "P\n");
+        assert_eq!(insertion_text("text\n", "P"), "P\n");
+        assert_eq!(insertion_text("text", "P"), "\nP\n");
+    }
+
+    #[test]
+    fn placeholder_range_finds_the_first_one_only_if_present() {
+        let ph = placeholder_text(1);
+        let body = format!("a\n{ph}\nb {ph}");
+        assert_eq!(placeholder_range(&body, &ph), Some(2..2 + ph.len()));
+        assert_eq!(placeholder_range("deleted", &ph), None);
+        assert_eq!(placeholder_range("", &ph), None);
+        assert_eq!(placeholder_range("é𝄞P", "P"), Some(6..7), "byte offsets past multibyte chars");
+    }
+
+    #[test]
+    fn caret_shifts_with_the_replacement() {
+        let range = 10..20;
+        assert_eq!(shift_offset(3, &range, 4), 3, "before stays");
+        assert_eq!(shift_offset(10, &range, 4), 10, "at the start stays");
+        assert_eq!(shift_offset(20, &range, 4), 14, "at the end shifts");
+        assert_eq!(shift_offset(25, &range, 30), 45, "after shifts by the length change");
+        assert_eq!(shift_offset(15, &range, 4), 14, "inside moves to the replacement's end");
+    }
+
+    #[test]
+    fn clipboard_classification() {
+        let bitmap = [ClipboardEntry::Image(png())];
+        assert!(matches!(classify_clipboard(&bitmap), PastedImages::Clipboard(_)));
+        let text = [ClipboardEntry::String(gpui_kit::ClipboardString::new("hi".into()))];
+        assert!(matches!(classify_clipboard(&text), PastedImages::None));
+        assert!(matches!(classify_clipboard(&[]), PastedImages::None));
+        match classify_clipboard(&[files(&["a.png", "b.txt"])]) {
+            PastedImages::Files(found) => assert_eq!(found, paths(&["a.png"])),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(classify_clipboard(&[files(&["b.txt"])]), PastedImages::None));
+        // A file copy that also carries a preview bitmap pastes the files, not the bitmap.
+        let mixed = [ClipboardEntry::Image(png()), files(&["a.gif"])];
+        assert!(matches!(classify_clipboard(&mixed), PastedImages::Files(_)));
     }
 }

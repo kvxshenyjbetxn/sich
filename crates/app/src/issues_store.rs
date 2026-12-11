@@ -411,6 +411,22 @@ impl IssuesStore {
         .detach();
     }
 
+    /// Uploads a local image to GitHub and hands back its markdown-ready URL.
+    pub(crate) fn upload_image(&mut self, path: PathBuf, done: Done<String>, cx: &mut Context<Self>) {
+        let Some(ctx) = self.ctx.clone() else {
+            done(Err("No repository".to_owned()), cx);
+            return;
+        };
+        let job = cx.background_spawn(async move {
+            ctx.github().upload_issue_image(&path).map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |store, cx| {
+            let result = job.await;
+            let _ = store.update(cx, |_, cx| done(result, cx));
+        })
+        .detach();
+    }
+
     /// Shows `message` in the details view (e.g. "no agent terminal").
     pub(crate) fn report_error(&mut self, message: String, cx: &mut Context<Self>) {
         let Some(key) = self.ctx.as_ref().map(IssuesCtx::key) else { return };

@@ -40,7 +40,7 @@ pub use gh::{GhCli, GhExec, GhOutput};
 pub use github::{CreatePr, CreatedPr, GitHub, HeadRef, MergeMethod};
 pub use issues::{
     CloseReason, IssueComment, IssueDetails, IssueEdit, IssueLabel, IssuePage, IssueSort, IssueState,
-    IssueStateFilter, IssueStateReason, IssueSummary, LinkedPr, NewIssue, build_search_query, issue_agent_line,
+    IssueStateFilter, MAX_IMAGE_BYTES, image_content_type, image_upload_supported, IssueStateReason, IssueSummary, LinkedPr, NewIssue, build_search_query, issue_agent_line,
     issue_report, parse_issue_details, parse_issue_page, strip_html_comments,
 };
 pub use merge::{ALREADY_MERGEABLE, MergeOptions};

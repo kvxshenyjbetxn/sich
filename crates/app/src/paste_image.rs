@@ -32,7 +32,7 @@ pub fn clipboard_image(item: &ClipboardItem) -> Option<&Image> {
     pick_image(item.entries())
 }
 
-fn pick_image(entries: &[ClipboardEntry]) -> Option<&Image> {
+pub(crate) fn pick_image(entries: &[ClipboardEntry]) -> Option<&Image> {
     let has_text = entries.iter().any(|e| match e {
         ClipboardEntry::String(s) => !s.text().is_empty(),
         ClipboardEntry::ExternalPaths(p) => !p.paths().is_empty(),
