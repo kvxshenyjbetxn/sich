@@ -136,13 +136,19 @@ fn parse_summary(value: &Value) -> Option<IssueSummary> {
     })
 }
 
-/// Parses the response of the search query.
+/// Parses the response of the search query or of `repository.issues`.
 pub fn parse_issue_page(stdout: &str) -> Result<IssuePage, ForgeError> {
     let value = parse_response(stdout)?;
-    let search = value
-        .pointer("/data/search")
-        .filter(|s| s.is_object())
-        .ok_or_else(|| ForgeError::Failed("GitHub returned no search results".to_owned()))?;
+    // The search API reports `issueCount`; `repository.issues` reports `totalCount`.
+    let (search, total_key) = if let Some(search) = value.pointer("/data/search").filter(|s| s.is_object()) {
+        (search, "issueCount")
+    } else {
+        let issues = value
+            .pointer("/data/repository/issues")
+            .filter(|s| s.is_object())
+            .ok_or_else(|| ForgeError::Failed("GitHub returned no search results".to_owned()))?;
+        (issues, "totalCount")
+    };
     let items = search
         .get("nodes")
         .and_then(Value::as_array)
@@ -153,7 +159,7 @@ pub fn parse_issue_page(stdout: &str) -> Result<IssuePage, ForgeError> {
     let end_cursor = info.and_then(|i| opt_text(i, "endCursor"));
     Ok(IssuePage {
         items,
-        total_count: count(search, "issueCount"),
+        total_count: count(search, total_key),
         end_cursor: if has_next { end_cursor } else { None },
         has_next,
     })
@@ -318,6 +324,29 @@ mod tests {
         assert!(!page.has_next);
         assert_eq!(page.end_cursor, None);
         assert!(page.items.is_empty());
+    }
+
+    #[test]
+    fn repository_issues_page_parses() {
+        let json = r#"{"data":{"repository":{"issues":{"totalCount":12,"pageInfo":{"hasNextPage":true,"endCursor":"R1"},
+          "nodes":[{"number":7,"title":"T","state":"OPEN","author":{"login":"a"},"comments":{"totalCount":1}}]}}}}"#;
+        let page = parse_issue_page(json).unwrap();
+        assert_eq!(page.total_count, 12);
+        assert!(page.has_next);
+        assert_eq!(page.end_cursor.as_deref(), Some("R1"));
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].number, 7);
+    }
+
+    #[test]
+    fn repository_issues_empty_and_last_page() {
+        let json = r#"{"data":{"repository":{"issues":{"totalCount":0,"pageInfo":{"hasNextPage":false,"endCursor":"Z"},"nodes":[]}}}}"#;
+        let page = parse_issue_page(json).unwrap();
+        assert_eq!(page.total_count, 0);
+        assert!(!page.has_next);
+        assert_eq!(page.end_cursor, None);
+        assert!(page.items.is_empty());
+        assert!(parse_issue_page(r#"{"data":{"repository":null}}"#).is_err());
     }
 
     #[test]

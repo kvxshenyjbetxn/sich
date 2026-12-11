@@ -28,12 +28,53 @@ const REACTIONS: &str = "reactionGroups{content viewerHasReacted reactors{totalC
 const COMMENT_FIELDS: &str = "id databaseId author{login} authorAssociation body bodyHTML createdAt updatedAt url viewerDidAuthor viewerCanUpdate viewerCanDelete reactionGroups{content viewerHasReacted reactors{totalCount}}";
 const PR_FIELDS: &str = "number title state url repository{nameWithOwner}";
 
+/// The issue fields of a list row (shared by the search and the repository listing).
+const ISSUE_ROW_FIELDS: &str = "number title state stateReason author{login} \
+     labels(first:20){nodes{name color description}} assignees(first:20){nodes{login}} \
+     comments{totalCount} createdAt updatedAt url milestone{title}";
+
 fn query_search() -> String {
     format!(
         "query($q:String!,$first:Int!,$after:String){{ search(type:ISSUE,query:$q,first:$first,after:$after){{ \
-         issueCount {PAGE_INFO} nodes{{ ... on Issue{{ number title state stateReason author{{login}} \
-         labels(first:20){{nodes{{name color description}}}} assignees(first:20){{nodes{{login}}}} \
-         comments{{totalCount}} createdAt updatedAt url milestone{{title}} }} }} }} }}"
+         issueCount {PAGE_INFO} nodes{{ ... on Issue{{ {ISSUE_ROW_FIELDS} }} }} }} }}"
+    )
+}
+
+/// Where a list page comes from. The search API reads GitHub's search index, which lags behind
+/// (a just-closed issue still matches `is:open`); `repository.issues` is always current, so it
+/// serves every request it can express (no free text, a sort it can order by).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IssueSource {
+    Search,
+    Listing { field: &'static str, direction: &'static str },
+}
+
+/// Pure function of `(query, sort)` so the cursors of the first page and of load-more agree.
+pub(super) fn issue_source(query: &str, sort: IssueSort) -> IssueSource {
+    if !query.trim().is_empty() {
+        return IssueSource::Search;
+    }
+    match sort {
+        IssueSort::Updated => IssueSource::Listing { field: "UPDATED_AT", direction: "DESC" },
+        IssueSort::Created => IssueSource::Listing { field: "CREATED_AT", direction: "DESC" },
+        IssueSort::Comments => IssueSource::Listing { field: "COMMENTS", direction: "DESC" },
+        IssueSort::OldestCreated => IssueSource::Listing { field: "CREATED_AT", direction: "ASC" },
+        IssueSort::OldestUpdated => IssueSource::Listing { field: "UPDATED_AT", direction: "ASC" },
+        IssueSort::Reactions => IssueSource::Search,
+    }
+}
+
+/// `repository.issues` query. Enum arguments come from fixed whitelists, never from user text.
+fn query_listing(field: &str, direction: &str, state: IssueStateFilter) -> String {
+    let states = match state {
+        IssueStateFilter::Open => "states:[OPEN],",
+        IssueStateFilter::Closed => "states:[CLOSED],",
+        IssueStateFilter::All => "",
+    };
+    format!(
+        "query($owner:String!,$repo:String!,$first:Int!,$after:String){{ repository(owner:$owner,name:$repo){{ \
+         issues(first:$first,after:$after,{states}orderBy:{{field:{field},direction:{direction}}}){{ \
+         totalCount {PAGE_INFO} nodes{{ {ISSUE_ROW_FIELDS} }} }} }} }}"
     )
 }
 
@@ -119,7 +160,7 @@ impl<E: GhExec> GitHub<E> {
         args(&["issue", sub, &number.to_string(), "--repo", &self.issue_repo_arg()])
     }
 
-    /// One page of the issue search. `query` is the user's free text (full GitHub search syntax).
+    /// One page of the issue list (see `issue_source` for search vs repository listing). `query` is the user's free text (full GitHub search syntax).
     pub fn search_issues(
         &self,
         query: &str,
@@ -128,13 +169,26 @@ impl<E: GhExec> GitHub<E> {
         after: Option<&str>,
         page_size: u32,
     ) -> Result<IssuePage, ForgeError> {
-        let q = build_search_query(self.repo(), query, state, sort);
-        let mut strings = vec![("q", q.as_str())];
-        if let Some(cursor) = after.filter(|c| !c.is_empty()) {
-            strings.push(("after", cursor));
-        }
         let first = u64::from(page_size.clamp(1, MAX_PAGE_SIZE));
-        let argv = self.issue_gql(&query_search(), &strings, &[("first", first)]);
+        let cursor = after.filter(|c| !c.is_empty());
+        let argv = match issue_source(query, sort) {
+            IssueSource::Listing { field, direction } => {
+                let (owner, repo) = (self.repo().owner.clone(), self.repo().name.clone());
+                let mut strings = vec![("owner", owner.as_str()), ("repo", repo.as_str())];
+                if let Some(cursor) = cursor {
+                    strings.push(("after", cursor));
+                }
+                self.issue_gql(&query_listing(field, direction, state), &strings, &[("first", first)])
+            }
+            IssueSource::Search => {
+                let q = build_search_query(self.repo(), query, state, sort);
+                let mut strings = vec![("q", q.as_str())];
+                if let Some(cursor) = cursor {
+                    strings.push(("after", cursor));
+                }
+                self.issue_gql(&query_search(), &strings, &[("first", first)])
+            }
+        };
         let output = self.run_ok(&argv, READ_TIMEOUT)?;
         parse_issue_page(&output.stdout)
     }
@@ -210,6 +264,13 @@ impl<E: GhExec> GitHub<E> {
         let mut argv = self.issue_argv("close", number);
         argv.push("--reason".to_owned());
         argv.push(reason.gh_arg().to_owned());
+        self.run_ok(&argv, WRITE_TIMEOUT).map(|_| ())
+    }
+
+    /// Permanently deletes the issue (needs admin rights on the repository).
+    pub fn delete_issue(&self, number: u64) -> Result<(), ForgeError> {
+        let mut argv = self.issue_argv("delete", number);
+        argv.push("--yes".to_owned());
         self.run_ok(&argv, WRITE_TIMEOUT).map(|_| ())
     }
 
@@ -477,6 +538,85 @@ mod tests {
         assert!(calls[0].windows(2).any(|w| w == ["-F", "first=1"]));
         assert!(calls[1].windows(2).any(|w| w == ["-F", "first=100"]));
         assert!(!calls[1].iter().any(|a| a.starts_with("after=")));
+    }
+
+    const LISTING_JSON: &str = r#"{"data":{"repository":{"issues":{"totalCount":2,"pageInfo":{"hasNextPage":true,"endCursor":"N"},
+        "nodes":[{"number":9,"title":"A","state":"OPEN","author":{"login":"x"},"comments":{"totalCount":0}}]}}}}"#;
+
+    #[test]
+    fn source_selection_covers_every_sort_and_query() {
+        use IssueSort::*;
+        for sort in [Updated, Created, Comments, Reactions, OldestCreated, OldestUpdated] {
+            for query in ["crash", "  x ", "is:open"] {
+                assert_eq!(issue_source(query, sort), IssueSource::Search, "{sort:?} {query}");
+            }
+        }
+        for query in ["", "   ", "\t\n"] {
+            let listing = |field, direction| IssueSource::Listing { field, direction };
+            assert_eq!(issue_source(query, Updated), listing("UPDATED_AT", "DESC"));
+            assert_eq!(issue_source(query, Created), listing("CREATED_AT", "DESC"));
+            assert_eq!(issue_source(query, Comments), listing("COMMENTS", "DESC"));
+            assert_eq!(issue_source(query, OldestCreated), listing("CREATED_AT", "ASC"));
+            assert_eq!(issue_source(query, OldestUpdated), listing("UPDATED_AT", "ASC"));
+            assert_eq!(issue_source(query, Reactions), IssueSource::Search);
+        }
+    }
+
+    #[test]
+    fn listing_query_text_per_state_and_order() {
+        let open = query_listing("UPDATED_AT", "DESC", IssueStateFilter::Open);
+        assert!(open.contains("states:[OPEN],orderBy:{field:UPDATED_AT,direction:DESC}"), "{open}");
+        let closed = query_listing("CREATED_AT", "ASC", IssueStateFilter::Closed);
+        assert!(closed.contains("states:[CLOSED],orderBy:{field:CREATED_AT,direction:ASC}"), "{closed}");
+        let all = query_listing("COMMENTS", "DESC", IssueStateFilter::All);
+        assert!(!all.contains("states"), "{all}");
+        assert!(all.contains("orderBy:{field:COMMENTS,direction:DESC}"));
+        for query in [&open, &closed, &all] {
+            assert!(query.contains("totalCount") && query.contains("pageInfo{hasNextPage endCursor}"));
+            assert!(query.contains("comments{totalCount}") && query.contains("stateReason"));
+        }
+    }
+
+    #[test]
+    fn empty_query_lists_the_repository_and_paginates() {
+        let exec = FakeExec::with(vec![ok(LISTING_JSON), ok(LISTING_JSON)]);
+        let gh = github(&exec);
+        let page = gh.search_issues("  ", IssueStateFilter::Open, IssueSort::Updated, None, 30).unwrap();
+        assert_eq!((page.items.len(), page.total_count, page.has_next), (1, 2, true));
+        gh.search_issues("", IssueStateFilter::Closed, IssueSort::OldestCreated, Some("CUR"), 500).unwrap();
+        let calls = exec.calls();
+        let first = &calls[0];
+        assert!(first[3].starts_with("query=query($owner:String!,$repo:String!,$first:Int!"));
+        assert!(first[3].contains("states:[OPEN]"));
+        for pair in [["-f", "owner=o"], ["-f", "repo=r"], ["-F", "first=30"]] {
+            assert!(first.windows(2).any(|w| w == pair), "{pair:?}");
+        }
+        assert!(!first.iter().any(|a| a.starts_with("after=") || a.starts_with("q=")));
+        let second = &calls[1];
+        assert!(second[3].contains("states:[CLOSED],orderBy:{field:CREATED_AT,direction:ASC}"));
+        assert!(second.windows(2).any(|w| w == ["-f", "after=CUR"]));
+        assert!(second.windows(2).any(|w| w == ["-F", "first=100"]));
+    }
+
+    #[test]
+    fn reactions_sort_and_free_text_keep_using_search() {
+        let exec = FakeExec::with(vec![ok(SEARCH_JSON), ok(SEARCH_JSON)]);
+        let gh = github(&exec);
+        gh.search_issues("", IssueStateFilter::Open, IssueSort::Reactions, None, 10).unwrap();
+        gh.search_issues("bug", IssueStateFilter::Open, IssueSort::Updated, None, 10).unwrap();
+        for call in exec.calls() {
+            assert!(call[3].contains("search(type:ISSUE"));
+            assert!(call.iter().any(|a| a.starts_with("q=")));
+        }
+    }
+
+    #[test]
+    fn delete_issue_argv() {
+        let exec = FakeExec::with(vec![ok(""), fail(1, "admin rights required")]);
+        let gh = github(&exec);
+        gh.delete_issue(12).unwrap();
+        assert_eq!(exec.calls()[0], strs(&["issue", "delete", "12", "--repo", "o/r", "--yes"]));
+        assert_eq!(gh.delete_issue(12).unwrap_err(), ForgeError::Failed("admin rights required".into()));
     }
 
     #[test]

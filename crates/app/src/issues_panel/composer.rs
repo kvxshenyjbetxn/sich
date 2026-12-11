@@ -8,9 +8,12 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{AnyElement, Context, IntoElement as _, ParentElement as _, Styled as _, Window, div, px};
 use sich_git::forge::{CloseReason, IssueDetails, IssueState};
 
+use std::rc::Rc;
+
 use super::IssuesPanel;
 use crate::i18n::{Language, Tr, tr};
 use crate::issues_store::Op;
+use crate::worktree_dialogs;
 
 impl IssuesPanel {
     /// Sends `op` and runs `on_ok` (with the window) when GitHub accepted it. Nothing happens
@@ -70,6 +73,25 @@ impl IssuesPanel {
         self.run_change(number, Op::Reopen, window, cx, |_, _, _| {});
     }
 
+    /// Asks before deleting issue `number` for good; an error shows in the view's error notice.
+    fn confirm_delete_issue(&mut self, number: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = crate::settings::language(cx);
+        let store = self.store.clone();
+        worktree_dialogs::open_confirm(
+            window,
+            cx,
+            tr(lang, Tr::IssuesDelete).into(),
+            tr(lang, Tr::IssuesDeleteConfirm).replace("{n}", &number.to_string()),
+            None,
+            tr(lang, Tr::IssuesDelete),
+            true,
+            Rc::new(move |_, cx| {
+                let done: crate::issues_store::Done<()> = Box::new(|_, _| {});
+                store.update(cx, |store, cx| store.delete_issue(number, done, cx));
+            }),
+        );
+    }
+
     pub(super) fn composer_section(
         &self,
         number: u64,
@@ -81,7 +103,6 @@ impl IssuesPanel {
         let Some(input) = self.composer() else { return div().into_any_element() };
         let has_text = !self.composer_text(cx).is_empty();
         let open = details.summary.state == IssueState::Open;
-        let _ = number;
 
         let state_button = details.viewer_can_update.then(|| {
             if open {
@@ -132,6 +153,16 @@ impl IssuesPanel {
                     .gap_1()
                     .items_center()
                     .child(div().flex_1().children(state_button))
+                    .children(details.viewer_can_update.then(|| {
+                        Button::new("issue-delete")
+                            .danger()
+                            .ghost()
+                            .xsmall()
+                            .disabled(busy)
+                            .icon(Icon::new(Ic::Trash))
+                            .label(tr(lang, Tr::IssuesDelete))
+                            .on_click(cx.listener(move |this, _, window, cx| this.confirm_delete_issue(number, window, cx)))
+                    }))
                     .child(
                         Button::new("issue-comment-send")
                             .primary()

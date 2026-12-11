@@ -385,6 +385,41 @@ impl IssuesStore {
         true
     }
 
+    /// Deletes issue `number` for good. Not an `Op`: the details are gone afterwards, so they must
+    /// not be fetched again. On success the issue is forgotten and the list refreshed; a failure
+    /// goes to `done`.
+    pub(crate) fn delete_issue(&mut self, number: u64, done: Done<()>, cx: &mut Context<Self>) {
+        let Some(ctx) = self.ctx.clone() else {
+            done(Err("No repository".to_owned()), cx);
+            return;
+        };
+        let key = ctx.key();
+        if !self.state_mut(&key).begin_op(number) {
+            done(Err(String::new()), cx);
+            return;
+        }
+        let github_ctx = ctx.clone();
+        let job = cx.background_spawn(async move {
+            github_ctx.github().delete_issue(number).map_err(|error| error.to_string())
+        });
+        cx.spawn(async move |store, cx| {
+            let result = job.await;
+            let _ = store.update(cx, |store, cx| {
+                let state = store.state_mut(&key);
+                state.finish_op(number, &result, false);
+                if result.is_ok() {
+                    state.forget_issue(number);
+                    state.list.mark_stale();
+                    store.start_refresh(&ctx, cx);
+                }
+                done(result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Creates an issue; on success the list is refreshed and the new issue is opened.
     pub(crate) fn create_issue(&mut self, new: NewIssue, done: Done<u64>, cx: &mut Context<Self>) {
         let Some(ctx) = self.ctx.clone() else {

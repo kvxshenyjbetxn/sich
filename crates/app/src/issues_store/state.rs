@@ -13,7 +13,7 @@ use sich_git::forge::{
 /// Issues per request.
 pub(crate) const PAGE_SIZE: u32 = 30;
 /// The first page is refreshed this often while the tab is on screen.
-pub(crate) const POLL_EVERY: Duration = Duration::from_secs(60);
+pub(crate) const POLL_EVERY: Duration = Duration::from_secs(30);
 /// Showing the tab again refreshes data older than this.
 pub(crate) const ACTIVATION_STALE: Duration = Duration::from_secs(5);
 
@@ -301,6 +301,15 @@ impl IssueList {
     }
 
     /// Replaces the entry of `summary` (e.g. after the details were refetched).
+    /// Drops a deleted issue from the rows; the total follows when the row was there.
+    pub(crate) fn forget(&mut self, number: u64) {
+        let before = self.items.len();
+        self.items.retain(|item| item.number != number);
+        if self.items.len() < before {
+            self.total = self.total.saturating_sub(1);
+        }
+    }
+
     pub(crate) fn update_summary(&mut self, summary: &IssueSummary) {
         if let Some(slot) = self.items.iter_mut().find(|item| item.number == summary.number) {
             *slot = summary.clone();
@@ -508,6 +517,15 @@ impl RepoState {
             slot.invalidate();
         }
         true
+    }
+
+    /// The issue was deleted on GitHub: forget its row and details, and leave its view.
+    pub(crate) fn forget_issue(&mut self, number: u64) {
+        self.list.forget(number);
+        self.details.remove(&number);
+        if self.view == ViewMode::Details(number) {
+            self.view = ViewMode::List;
+        }
     }
 
     /// Starts sending issue `number` to an agent. `false` while another action runs.
@@ -751,6 +769,35 @@ mod tests {
     }
 
     #[test]
+    fn forget_issue_removes_row_details_and_leaves_its_view() {
+        let mut repo = RepoState::default();
+        repo.list.items = vec![issue(1), issue(2), issue(3)];
+        repo.list.total = 3;
+        repo.details.insert(2, DetailsSlot::default());
+        repo.details.insert(3, DetailsSlot::default());
+        repo.open_details(2);
+        repo.forget_issue(2);
+        assert_eq!(nums(&repo.list.items), vec![1, 3]);
+        assert_eq!(repo.list.total, 2);
+        assert!(!repo.details.contains_key(&2) && repo.details.contains_key(&3));
+        assert_eq!(repo.view, ViewMode::List);
+    }
+
+    #[test]
+    fn forget_issue_keeps_other_view_and_unknown_total() {
+        let mut repo = RepoState::default();
+        repo.list.items = vec![issue(1)];
+        repo.list.total = 1;
+        repo.open_details(1);
+        repo.forget_issue(9);
+        assert_eq!(repo.view, ViewMode::Details(1));
+        assert_eq!((repo.list.items.len(), repo.list.total), (1, 1), "a row that is not there leaves the total");
+        let mut empty = RepoState::default();
+        empty.forget_issue(1);
+        assert_eq!(empty.list.total, 0);
+    }
+
+    #[test]
     fn polling_policy() {
         let now = Instant::now();
         let mut list = IssueList::default();
@@ -758,7 +805,7 @@ mod tests {
         let g = list.begin_refresh(now).unwrap();
         assert!(!list.due(now + Duration::from_secs(600), Due::Poll), "running");
         list.apply_first(g, Ok(page(&[1], None, 1)));
-        assert!(!list.due(now + Duration::from_secs(59), Due::Poll));
+        assert!(!list.due(now + POLL_EVERY - Duration::from_secs(1), Due::Poll));
         assert!(list.due(now + POLL_EVERY, Due::Poll));
         assert!(!list.due(now + Duration::from_secs(4), Due::Activation));
         assert!(list.due(now + ACTIVATION_STALE, Due::Activation));
