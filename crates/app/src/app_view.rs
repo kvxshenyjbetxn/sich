@@ -202,6 +202,8 @@ pub struct AppView {
     next_restore_token: u64,
     restore_started: Option<Instant>,
     window_state: Option<SavedWindow>,
+    /// Last measured `session::origin_bias`, used to convert a snapped window's live bounds.
+    window_bias: Option<(f32, f32)>,
     last_session: Option<Session>,
     pending_save: Option<Session>,
     save_scheduled: bool,
@@ -416,6 +418,7 @@ impl AppView {
             next_restore_token: 0,
             restore_started: None,
             window_state: None,
+            window_bias: None,
             last_session: None,
             pending_save: None,
             save_scheduled: false,
@@ -587,7 +590,7 @@ impl AppView {
         }).detach();
         self.window_active = window.is_window_active();
         self.hwnd = win_flash::hwnd_of(window);
-        self.window_state = saved_window_of(window, cx);
+        self.window_state = saved_window_of(window, cx, &mut self.window_bias);
 
         let lang = settings::language(cx);
         match Tray::new(lang, &tray::tray_tooltip(lang, 0, 0), self.events_tx.clone()) {
@@ -609,7 +612,7 @@ impl AppView {
             false
         });
         cx.observe_window_bounds(window, |this, window, cx| {
-            this.window_state = saved_window_of(window, cx).or(this.window_state);
+            this.window_state = saved_window_of(window, cx, &mut this.window_bias).or(this.window_state);
             let infos: Vec<TerminalInfo> =
                 this.client.snapshot().terminals.iter().map(|t| t.info.clone()).collect();
             this.touch_session(&infos, cx);
@@ -2608,7 +2611,11 @@ async fn fetch_latest_now() -> anyhow::Result<Option<updater::Release>> {
 }
 
 /// Window bounds for the session (logical pixels); `None` when they look bogus.
-fn saved_window_of(window: &Window, cx: &gpui_kit::gpui::App) -> Option<SavedWindow> {
+fn saved_window_of(
+    window: &Window,
+    cx: &gpui_kit::gpui::App,
+    bias: &mut Option<(f32, f32)>,
+) -> Option<SavedWindow> {
     let (bounds, maximized, windowed) = match window.window_bounds() {
         WindowBounds::Windowed(b) => (b, false, true),
         WindowBounds::Maximized(b) => (b, true, false),
@@ -2619,9 +2626,14 @@ fn saved_window_of(window: &Window, cx: &gpui_kit::gpui::App) -> Option<SavedWin
         SavedWindow::from_bounds(f32::from(o.x), f32::from(o.y), f32::from(s.width), f32::from(s.height), maximized)
     };
     let restore = to_saved(bounds, maximized);
-    // A snapped window's restore rect is its pre-snap position: save where it really is.
+    // A snapped window's restore rect is its pre-snap position: save where it really is. For an
+    // unsnapped one the live origin is biased vs the restore rect, so `windowed_to_save` keeps the
+    // restore rect and we only measure the bias to correct snapped windows.
     let live = windowed.then(|| to_saved(window.bounds(), false)).flatten();
-    session::windowed_to_save(live, restore)
+    if let Some(b) = session::origin_bias(live.as_ref(), restore.as_ref()) {
+        *bias = Some(b);
+    }
+    session::windowed_to_save(live, restore, *bias)
     .map(|w| SavedWindow {
         display: window.display(cx).and_then(|d| d.uuid().ok()).map(|u| session::display_key(u.as_u128())),
         ..w
