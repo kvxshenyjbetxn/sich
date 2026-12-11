@@ -1,0 +1,153 @@
+//! Chat view data model.
+
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(crate) struct Transcript {
+    pub items: Vec<ChatItem>,
+    pub session_id: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub model: Option<String>,
+    pub truncated_head: bool,
+}
+
+impl Transcript {
+    /// The last tool call when it still has no result (the UI shows a permission card for it).
+    pub fn last_pending_tool(&self) -> Option<&ToolCall> {
+        self.items.iter().rev().find_map(|item| match item {
+            ChatItem::Tool(t) => Some(t),
+            _ => None,
+        }).filter(|t| t.pending())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ChatItem {
+    User(UserMsg),
+    Assistant(AssistantMsg),
+    Thinking(ThinkingMsg),
+    Tool(ToolCall),
+    Notice(Notice),
+}
+
+impl ChatItem {
+    /// Stable unique id for list rows.
+    pub fn key(&self) -> &str {
+        match self {
+            ChatItem::User(m) => &m.key,
+            ChatItem::Assistant(m) => &m.key,
+            ChatItem::Thinking(m) => &m.key,
+            ChatItem::Tool(m) => &m.key,
+            ChatItem::Notice(m) => &m.key,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UserMsg {
+    pub key: String,
+    pub text: String,
+    pub images: usize,
+    pub ts_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AssistantMsg {
+    pub key: String,
+    pub markdown: String,
+    pub model: Option<String>,
+    pub ts_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ThinkingMsg {
+    pub key: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolCall {
+    /// The `tool_use` id.
+    pub key: String,
+    pub name: String,
+    /// One line, at most 160 chars.
+    pub summary: String,
+    pub detail: ToolDetail,
+    pub result: Option<ToolResult>,
+}
+
+impl ToolCall {
+    /// No result yet.
+    pub fn pending(&self) -> bool {
+        self.result.is_none()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ToolDetail {
+    Bash { command: String, description: Option<String> },
+    /// Edit and MultiEdit.
+    Edit { path: String, diff: Vec<DiffLine> },
+    Write { path: String, lines: usize },
+    Read { path: String },
+    /// Grep, Glob.
+    Search { pattern: String, path: Option<String> },
+    /// TodoWrite.
+    Todo(Vec<TodoItem>),
+    /// Task / Agent.
+    Task { agent_type: Option<String>, description: String, prompt: String },
+    /// WebFetch url / WebSearch query.
+    Web { target: String },
+    /// Pretty JSON of the input, capped at 4000 chars.
+    Other { input_pretty: String },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DiffLine {
+    pub kind: DiffKind,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffKind {
+    Add,
+    Del,
+    Ctx,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TodoItem {
+    pub text: String,
+    pub status: TodoStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TodoStatus {
+    Pending,
+    InProgress,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ToolResult {
+    /// Capped at 20_000 chars; a cut result ends with a "…" line.
+    pub text: String,
+    pub is_error: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Notice {
+    pub key: String,
+    pub kind: NoticeKind,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    SlashCommand,
+    CommandOutput,
+    Interrupted,
+    Compacted,
+    Error,
+    HistoryTruncated,
+}

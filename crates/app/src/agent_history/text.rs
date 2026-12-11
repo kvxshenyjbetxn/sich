@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Control characters become spaces and whitespace runs collapse; cut to `max` chars with `…`.
-pub(super) fn one_line(text: &str, max: usize) -> String {
+pub(crate) fn one_line(text: &str, max: usize) -> String {
     let joined = text
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -40,7 +40,7 @@ const INJECTED_PREFIXES: [&str; 14] = [
     "[Request interrupted by user",
 ];
 
-pub(super) fn is_injected(text: &str) -> bool {
+pub(crate) fn is_injected(text: &str) -> bool {
     let text = text.trim_start();
     INJECTED_PREFIXES.iter().any(|prefix| text.starts_with(prefix))
 }
@@ -72,7 +72,7 @@ pub(super) fn content_text(content: &Value) -> Option<String> {
 }
 
 /// RFC 3339 timestamp to unix milliseconds; `None` for garbage or dates before 1970.
-pub(super) fn parse_ms(raw: &str) -> Option<u64> {
+pub(crate) fn parse_ms(raw: &str) -> Option<u64> {
     let parsed = chrono::DateTime::parse_from_rfc3339(raw.trim()).ok()?;
     u64::try_from(parsed.timestamp_millis()).ok()
 }

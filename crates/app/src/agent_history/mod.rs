@@ -12,7 +12,7 @@
 mod claude;
 mod codex;
 mod filter;
-mod text;
+pub(crate) mod text;
 
 use std::collections::HashMap;
 use std::fs::File;

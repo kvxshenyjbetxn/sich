@@ -2,6 +2,7 @@
 
 mod agent_badge;
 mod agent_history;
+mod chat;
 mod agent_hooks;
 mod agents_panel;
 mod app_menu;
