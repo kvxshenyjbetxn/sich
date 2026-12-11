@@ -9,6 +9,7 @@ mod app_view;
 mod assets;
 #[cfg(test)]
 mod build_paths;
+mod chat_pane;
 mod claude_ctx;
 mod claude_images;
 mod cli;

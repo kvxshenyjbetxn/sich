@@ -762,6 +762,19 @@ pub enum Tr {
     FileTreeOpen,
     FileTreeOpenReadOnly,
     FileTreeCopyRelativePath,
+    ChatTerminal,
+    ChatShowAsChat,
+    ChatShowTerminal,
+    ChatAllow,
+    ChatDeny,
+    ChatOpenTerminal,
+    ChatStop,
+    ChatSend,
+    ChatNeedsYou,
+    ChatPlaceholder,
+    ChatDefault,
+    ChatDefaultDesc,
+    ChatBodyPlaceholder,
 }
 
 impl Tr {
@@ -1478,6 +1491,19 @@ impl Tr {
         Tr::FileTreeOpen,
         Tr::FileTreeOpenReadOnly,
         Tr::FileTreeCopyRelativePath,
+        Tr::ChatTerminal,
+        Tr::ChatShowAsChat,
+        Tr::ChatShowTerminal,
+        Tr::ChatAllow,
+        Tr::ChatDeny,
+        Tr::ChatOpenTerminal,
+        Tr::ChatStop,
+        Tr::ChatSend,
+        Tr::ChatNeedsYou,
+        Tr::ChatPlaceholder,
+        Tr::ChatDefault,
+        Tr::ChatDefaultDesc,
+        Tr::ChatBodyPlaceholder,
     ];
 }
 
@@ -4952,6 +4978,71 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Uk => "Копіювати відносний шлях",
             Ru => "Копировать относительный путь",
             En => "Copy relative path",
+        },
+        Tr::ChatTerminal => match lang {
+            Uk => "Термінал",
+            Ru => "Терминал",
+            En => "Terminal",
+        },
+        Tr::ChatShowAsChat => match lang {
+            Uk => "Показати як чат",
+            Ru => "Показать как чат",
+            En => "Show as chat",
+        },
+        Tr::ChatShowTerminal => match lang {
+            Uk => "Показати термінал",
+            Ru => "Показать терминал",
+            En => "Show terminal",
+        },
+        Tr::ChatAllow => match lang {
+            Uk => "Дозволити",
+            Ru => "Разрешить",
+            En => "Allow",
+        },
+        Tr::ChatDeny => match lang {
+            Uk => "Відхилити",
+            Ru => "Отклонить",
+            En => "Deny",
+        },
+        Tr::ChatOpenTerminal => match lang {
+            Uk => "Відкрити термінал",
+            Ru => "Открыть терминал",
+            En => "Open terminal",
+        },
+        Tr::ChatStop => match lang {
+            Uk => "Стоп",
+            Ru => "Стоп",
+            En => "Stop",
+        },
+        Tr::ChatSend => match lang {
+            Uk => "Надіслати",
+            Ru => "Отправить",
+            En => "Send",
+        },
+        Tr::ChatNeedsYou => match lang {
+            Uk => "Claude чекає на тебе",
+            Ru => "Claude ждёт тебя",
+            En => "Claude needs you",
+        },
+        Tr::ChatPlaceholder => match lang {
+            Uk => "Напиши Claude…",
+            Ru => "Напиши Claude…",
+            En => "Message Claude…",
+        },
+        Tr::ChatDefault => match lang {
+            Uk => "Відкривати Claude у вигляді чату",
+            Ru => "Открывать Claude в виде чата",
+            En => "Open Claude terminals as chat",
+        },
+        Tr::ChatDefaultDesc => match lang {
+            Uk => "Термінал залишається в кожній панелі, перемикатися можна в будь-який момент.",
+            Ru => "Терминал остаётся в каждой панели, переключаться можно в любой момент.",
+            En => "The terminal stays in every pane; you can switch at any time.",
+        },
+        Tr::ChatBodyPlaceholder => match lang {
+            Uk => "Повідомлення чату з'являться тут.",
+            Ru => "Сообщения чата появятся здесь.",
+            En => "Chat messages will appear here.",
         },
     }
 }

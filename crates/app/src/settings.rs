@@ -107,6 +107,8 @@ pub struct AppSettings {
     pub(crate) worktree_location: WorktreeLocation,
     /// Run the phone gateway so the Sich phone app can reach this computer.
     pub phone_sync: bool,
+    /// Open Claude terminals in the chat view by default.
+    pub chat_default: bool,
 }
 
 impl Default for AppSettings {
@@ -140,6 +142,7 @@ impl Default for AppSettings {
             pr_merge_method: PrMergeMethod::default(),
             worktree_location: WorktreeLocation::default(),
             phone_sync: false,
+            chat_default: false,
         }
     }
 }
@@ -418,6 +421,15 @@ pub(crate) fn set_diff_wrap_lines(wrap: bool, cx: &mut App) {
     }
 }
 
+pub fn set_chat_default(enabled: bool, cx: &mut App) {
+    let mut s = get(cx);
+    if s.chat_default != enabled {
+        s.chat_default = enabled;
+        store(s, cx);
+        cx.refresh_windows();
+    }
+}
+
 pub fn set_github_prs(enabled: bool, cx: &mut App) {
     let mut s = get(cx);
     if s.github_prs != enabled {
@@ -689,6 +701,16 @@ mod tests {
         if let Some(p) = config_file("session.json") {
             assert!(p.ends_with(std::path::Path::new("sich").join("session.json")));
         }
+    }
+
+    #[test]
+    fn chat_default_defaults_to_false_and_round_trips() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.chat_default);
+        assert!(!AppSettings::default().chat_default);
+        let on = AppSettings { chat_default: true, ..old };
+        let back: AppSettings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.chat_default);
     }
 
     #[test]

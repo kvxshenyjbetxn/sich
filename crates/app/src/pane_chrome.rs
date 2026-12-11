@@ -1,5 +1,6 @@
 //! Per-pane terminal chrome and the shared terminal tab context menu.
 
+use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
@@ -9,11 +10,33 @@ use gpui_kit::{
 };
 
 use crate::app_view::AppView;
+use crate::chat_pane::PaneMode;
 use crate::daemon_client::TermEntry;
 use crate::i18n::{Language, Tr, tr};
 use crate::split_drag::{DragGhost, TerminalDrag};
 use crate::tab_bar::{entry_title, tab_label};
 use crate::terminal_layout::Edge;
+
+/// Small icon button that flips a Claude pane between terminal and chat (`None` mode: not offered).
+pub(crate) fn chat_toggle_button(
+    id: sich_proto::TermId,
+    mode: PaneMode,
+    lang: Language,
+    cx: &Context<AppView>,
+) -> Button {
+    let (icon, tip) = match mode {
+        PaneMode::Terminal => (Ic::MessageSquare, Tr::ChatShowAsChat),
+        PaneMode::Chat => (Ic::SquareTerminal, Tr::ChatShowTerminal),
+    };
+    let hint = crate::shortcuts::label(crate::shortcuts::IS_MAC, true, "J");
+    Button::new(("pane-chat-toggle", id)).ghost().xsmall()
+        .icon(Icon::new(icon).with_size(px(12.)))
+        .tooltip(format!("{} ({hint})", tr(lang, tip)))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.toggle_pane_mode(id, window, cx);
+            cx.stop_propagation();
+        }))
+}
 
 pub(crate) fn terminal_menu(
     mut menu: PopupMenu,
@@ -21,6 +44,7 @@ pub(crate) fn terminal_menu(
     drag: &TerminalDrag,
     split: bool,
     handoff: bool,
+    chat: Option<PaneMode>,
     lang: Language,
 ) -> PopupMenu {
     let (right_app, right_drag) = (app.clone(), drag.clone());
@@ -42,6 +66,13 @@ pub(crate) fn terminal_menu(
         let (handoff_app, handoff_id) = (app.clone(), drag.id);
         menu = menu.separator().item(PopupMenuItem::new(tr(lang, Tr::HandoffMenu)).on_click(move |_, window, cx| {
             crate::handoff_dialog::open(handoff_app.clone(), handoff_id, window, cx);
+        }));
+    }
+    if let Some(mode) = chat {
+        let (chat_app, chat_id) = (app.clone(), drag.id);
+        let label = tr(lang, if mode == PaneMode::Chat { Tr::ChatShowTerminal } else { Tr::ChatShowAsChat });
+        menu = menu.separator().item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+            chat_app.update(cx, |this, cx| this.toggle_pane_mode(chat_id, window, cx));
         }));
     }
     let (close_app, id) = (app.clone(), drag.id);
@@ -72,6 +103,7 @@ impl AppView {
                 this.client.kill_terminal(id);
                 cx.stop_propagation();
             }));
+        let chat_toggle = self.chat_toggle_state(id, cx).map(|mode| chat_toggle_button(id, mode, lang, cx));
         h_flex()
             .id(("pane-header", id))
             .w_full().h(px(22.)).flex_shrink_0().min_w_0()
@@ -93,11 +125,13 @@ impl AppView {
                     }))
                     .child(div().min_w_0().truncate().child(label)),
             )
+            .children(chat_toggle.map(|button| div().flex_shrink_0().child(button)))
             .child(div().flex_shrink_0().child(close))
             .context_menu(move |menu, _, cx| {
                 let split = app.read(cx).terminal_is_split(id);
                 let handoff = crate::handoff_dialog::can_handoff(app.read(cx), id);
-                terminal_menu(menu, &app, &menu_drag, split, handoff, lang)
+                let chat = app.read(cx).chat_toggle_state(id, cx);
+                terminal_menu(menu, &app, &menu_drag, split, handoff, chat, lang)
             })
     }
 }

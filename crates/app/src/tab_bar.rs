@@ -120,6 +120,11 @@ impl AppView {
                     this.client.kill_terminal(id);
                     cx.stop_propagation();
                 }));
+            // Subtle chat/terminal switch on the active Claude tab (the single pane has no header).
+            let chat_toggle = is_active
+                .then(|| self.chat_toggle_state(id, cx))
+                .flatten()
+                .map(|mode| crate::pane_chrome::chat_toggle_button(id, mode, lang, cx));
             let close_wrap = if is_active {
                 div().child(close)
             } else {
@@ -166,11 +171,13 @@ impl AppView {
                             .text_size(px(13.))
                             .child(label),
                     )
+                    .children(chat_toggle)
                     .child(close_wrap)
                     .context_menu(move |menu, _, cx| {
                         let split = menu_app.read(cx).terminal_is_split(id);
                         let handoff = crate::handoff_dialog::can_handoff(menu_app.read(cx), id);
-                        terminal_menu(menu, &menu_app, &menu_drag, split, handoff, lang)
+                        let chat = menu_app.read(cx).chat_toggle_state(id, cx);
+                        terminal_menu(menu, &menu_app, &menu_drag, split, handoff, chat, lang)
                     }),
             )
         });
