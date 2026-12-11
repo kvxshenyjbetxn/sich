@@ -392,10 +392,44 @@ impl SavedWindow {
     }
 }
 
-/// What to save for the window: its live bounds when known and sane (not maximized), else the
-/// restore rect. On Windows the restore rect of a snapped window is its pre-snap position.
-pub fn windowed_to_save(live: Option<SavedWindow>, restore: Option<SavedWindow>) -> Option<SavedWindow> {
-    live.or(restore)
+/// Live and restore rects whose origins differ by at most this (logical px) and whose sizes match
+/// describe the same, unsnapped placement.
+const SAME_PLACEMENT_SLACK: f32 = 64.;
+
+/// Offset of the live client origin from the restore-rect origin for an unsnapped window.
+/// gpui on Windows splits the frame evenly above and below the client area, but the title bar makes
+/// the real top frame taller, so the live origin is offset from the restore rect gpui opens windows
+/// with. `None` when either is unknown or they describe different placements (a snapped window):
+/// sizes differ by more than 2px, or the origins differ by more than `SAME_PLACEMENT_SLACK`.
+pub fn origin_bias(live: Option<&SavedWindow>, restore: Option<&SavedWindow>) -> Option<(f32, f32)> {
+    let (l, r) = (live?, restore?);
+    let (dx, dy) = (l.x - r.x, l.y - r.y);
+    let same = (l.width - r.width).abs() <= 2.
+        && (l.height - r.height).abs() <= 2.
+        && dx.abs() <= SAME_PLACEMENT_SLACK
+        && dy.abs() <= SAME_PLACEMENT_SLACK;
+    same.then_some((dx, dy))
+}
+
+/// What to save for the window. An unsnapped window saves its restore rect, which round-trips
+/// exactly through gpui's window options (the live origin would drift by the frame bias on every
+/// restart). A snapped window (restore rect is its pre-snap position) saves its live bounds shifted
+/// back by the last measured `bias`. Without live bounds (minimized, parked) the restore rect is kept.
+pub fn windowed_to_save(
+    live: Option<SavedWindow>,
+    restore: Option<SavedWindow>,
+    bias: Option<(f32, f32)>,
+) -> Option<SavedWindow> {
+    if origin_bias(live.as_ref(), restore.as_ref()).is_some() {
+        return restore;
+    }
+    match live {
+        Some(l) => {
+            let (dx, dy) = bias.unwrap_or((0., 0.));
+            Some(SavedWindow { x: l.x - dx, y: l.y - dy, ..l })
+        }
+        None => restore,
+    }
 }
 
 /// Folds a display UUID into the compact key stored in `SavedWindow::display`.
@@ -1397,11 +1431,50 @@ mod tests {
     fn snapped_window_saves_live_bounds_and_minimized_keeps_restore_rect() {
         let restore = SavedWindow::from_bounds(-1297., 217., 1200., 760., false);
         let snapped = SavedWindow::from_bounds(-1440., 123., 1440., 1256., false);
-        assert_eq!(windowed_to_save(snapped.clone(), restore.clone()), snapped);
+        assert_eq!(windowed_to_save(snapped.clone(), restore.clone(), None), snapped);
         // Minimized: Windows parks the window at -32000, which `from_bounds` rejects.
         let parked = SavedWindow::from_bounds(-32000., -32000., 160., 28., false);
-        assert_eq!(windowed_to_save(parked, restore.clone()), restore);
-        assert_eq!(windowed_to_save(None, None), None);
+        assert_eq!(windowed_to_save(parked, restore.clone(), None), restore);
+        assert_eq!(windowed_to_save(None, None, None), None);
+    }
+
+    #[test]
+    fn unsnapped_window_saves_restore_rect_without_drift() {
+        let restore = SavedWindow::from_bounds(100., 200., 1200., 760., false);
+        let live = SavedWindow::from_bounds(100., 212., 1200., 760., false);
+        assert_eq!(windowed_to_save(live, restore, Some((0., 12.))), restore);
+        assert_eq!(windowed_to_save(live, restore, None), restore);
+        // Several restarts: gpui opens at S, then reports restore = S and live = S + (0, 12).
+        let mut saved = restore.unwrap();
+        for _ in 0..5 {
+            let r = Some(saved);
+            let l = Some(SavedWindow { y: saved.y + 12., ..saved });
+            let bias = origin_bias(l.as_ref(), r.as_ref());
+            saved = windowed_to_save(l, r, bias).unwrap();
+            assert_eq!((saved.x, saved.y), (100., 200.));
+        }
+    }
+
+    #[test]
+    fn snapped_window_live_bounds_are_shifted_by_known_bias() {
+        let restore = SavedWindow::from_bounds(-1297., 217., 1200., 760., false);
+        let snapped = SavedWindow::from_bounds(-1440., 123., 1440., 1256., false);
+        let want = SavedWindow::from_bounds(-1440., 111., 1440., 1256., false);
+        assert_eq!(windowed_to_save(snapped, restore, Some((0., 12.))), want);
+    }
+
+    #[test]
+    fn origin_bias_detects_same_placement_only() {
+        let r = SavedWindow::from_bounds(100., 200., 1200., 760., false);
+        let at = |x, y, w, h| SavedWindow::from_bounds(x, y, w, h, false);
+        assert_eq!(origin_bias(at(100., 212., 1200., 760.).as_ref(), r.as_ref()), Some((0., 12.)));
+        assert_eq!(origin_bias(at(100., 212., 1201., 759.).as_ref(), r.as_ref()), Some((0., 12.)));
+        assert_eq!(origin_bias(at(100., 212., 1203., 760.).as_ref(), r.as_ref()), None);
+        assert_eq!(origin_bias(at(100., 212., 1200., 764.).as_ref(), r.as_ref()), None);
+        assert_eq!(origin_bias(at(100., 300., 1200., 760.).as_ref(), r.as_ref()), None);
+        assert_eq!(origin_bias(at(-100., 200., 1200., 760.).as_ref(), r.as_ref()), None);
+        assert_eq!(origin_bias(None, r.as_ref()), None);
+        assert_eq!(origin_bias(r.as_ref(), None), None);
     }
 
     #[test]
