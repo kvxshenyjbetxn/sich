@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::Cancel;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
@@ -61,6 +62,12 @@ impl Choices {
             Kind::Milestone => self.milestone.clone().into_iter().collect(),
         }
     }
+}
+
+/// The kind to show after "+" of `clicked` was pressed while `open` is shown (`None` closes the
+/// picker): the open kind toggles off, another kind switches.
+fn pick_toggle(open: Option<Kind>, clicked: Kind) -> Option<Kind> {
+    if open == Some(clicked) { None } else { Some(clicked) }
 }
 
 /// The request for `title`/`body`/`choices`, or `None` while the title is blank.
@@ -223,6 +230,22 @@ impl NewIssueDialog {
         }
     }
 
+    /// Hides the inline picker and puts the focus back on the title.
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picking.take().is_some() {
+            self.title.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    /// "+" of `kind`: opens its picker, or closes it when it is the one already open.
+    fn toggle_pick(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+        match pick_toggle(self.picking.as_ref().map(|(open, _)| *open), kind) {
+            Some(kind) => self.start_pick(kind, window, cx),
+            None => self.close_picker(window, cx),
+        }
+    }
+
     fn start_pick(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         let on_pick: picker::OnPick = Rc::new(move |candidate: Candidate, _, cx: &mut App| {
@@ -361,7 +384,7 @@ impl NewIssueDialog {
                     .small()
                     .icon(Icon::new(Ic::Plus))
                     .tooltip(tr(lang, Tr::DetAdd))
-                    .on_click(cx.listener(move |this, _, window, cx| this.start_pick(kind, window, cx))),
+                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_pick(kind, window, cx))),
             )
     }
 }
@@ -399,7 +422,25 @@ impl Render for NewIssueDialog {
             .child(self.section(Kind::Label, Tr::IssuesLabels, cx))
             .child(self.section(Kind::Assignee, Tr::IssuesAssignees, cx))
             .child(self.section(Kind::Milestone, Tr::IssuesMilestone, cx))
-            .children(picker.map(|view| div().p_1().rounded(px(6.)).border_1().border_color(theme.border).child(view)))
+            .children(picker.map(|view| {
+                v_flex()
+                    .p_1()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme.border)
+                    // Escape closes only the picker, not the whole dialog (the dialog root
+                    // handles `Cancel` too, but this handler is closer to the focus and stops it).
+                    .on_action(cx.listener(|this, _: &Cancel, window, cx| this.close_picker(window, cx)))
+                    .child(h_flex().justify_end().child(
+                        Button::new("issue-new-picker-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Ic::Close))
+                            .tooltip(tr(lang, Tr::Close))
+                            .on_click(cx.listener(|this, _, window, cx| this.close_picker(window, cx))),
+                    ))
+                    .child(view)
+            }))
             .children(self.error.as_ref().map(|error| {
                 div().text_size(px(11.)).text_color(theme.red).line_clamp(4).child(error.clone())
             }))
@@ -432,6 +473,19 @@ impl Render for NewIssueDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plus_toggles_the_open_picker_and_switches_kinds() {
+        for kind in [Kind::Label, Kind::Assignee, Kind::Milestone] {
+            assert_eq!(pick_toggle(None, kind), Some(kind), "opens");
+            assert_eq!(pick_toggle(Some(kind), kind), None, "same kind closes");
+            for other in [Kind::Label, Kind::Assignee, Kind::Milestone] {
+                if other != kind {
+                    assert_eq!(pick_toggle(Some(other), kind), Some(kind), "other kind switches");
+                }
+            }
+        }
+    }
 
     #[test]
     fn blank_title_builds_nothing() {
