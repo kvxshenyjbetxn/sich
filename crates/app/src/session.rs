@@ -53,7 +53,8 @@ pub enum RightTab {
 }
 
 impl RightTab {
-    pub const ALL: &'static [Self] = &[Self::Git, Self::Pr, Self::Context, Self::Images, Self::Agents, Self::Issues];
+    /// Tab bar order (independent of the enum order, which only matters for compatibility).
+    pub const ALL: &'static [Self] = &[Self::Git, Self::Issues, Self::Pr, Self::Context, Self::Images, Self::Agents];
 
     /// The tab to actually show: the "Pull request" tab exists only while the PR section does,
     /// the "Issues" tab only while the repository is on GitHub; otherwise the panel falls back
@@ -759,7 +760,7 @@ mod tests {
         assert_eq!(RightTab::Pr.effective(false), RightTab::Git);
         assert_eq!(RightTab::Git.effective(true), RightTab::Git);
         assert_eq!(RightTab::Git.effective(false), RightTab::Git);
-        assert_eq!(RightTab::ALL, &[RightTab::Git, RightTab::Pr, RightTab::Context, RightTab::Images, RightTab::Agents, RightTab::Issues]);
+        assert_eq!(RightTab::ALL, &[RightTab::Git, RightTab::Issues, RightTab::Pr, RightTab::Context, RightTab::Images, RightTab::Agents]);
         assert_eq!(RightTab::Agents.effective(false), RightTab::Agents);
         assert_eq!(RightTab::Images.effective(false), RightTab::Images);
         assert_eq!(RightTab::Context.effective(false), RightTab::Context);
@@ -795,7 +796,7 @@ mod tests {
         // A session written before the tab existed has no such value and still parses.
         let old = Session::parse(r#"{"right_panel":{"open":false,"tab":"agents"}}"#).unwrap();
         assert_eq!(old.right_panel.tab, RightTab::Agents);
-        assert_eq!(RightTab::ALL.last(), Some(&RightTab::Issues), "Issues stays the last variant");
+        assert_eq!(RightTab::ALL[1], RightTab::Issues, "Issues sits between Git and the PR tab");
         // Falls back to Git while the repository is not on GitHub; other tabs are unaffected.
         assert_eq!(RightTab::Issues.effective_with(true, false), RightTab::Git);
         assert_eq!(RightTab::Issues.effective_with(false, true), RightTab::Issues);
