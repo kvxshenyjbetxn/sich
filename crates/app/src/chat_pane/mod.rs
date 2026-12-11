@@ -1,0 +1,384 @@
+//! Chat view of a Claude Code terminal pane: toolbar, message body, live strip, permission card
+//! and composer. The `claude` CLI keeps running in the PTY; the chat only reads its status and
+//! types into it like the user would.
+
+mod logic;
+
+use std::time::Duration;
+
+use gpui_kit::assets::IconName as Ic;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Size, Sizable as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, AppContext as _, ClickEvent, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Transformation, WeakEntity, Window, div, percentage,
+    px, rgb,
+};
+use sich_proto::{AgentKind, AgentStatus, TermId};
+
+use crate::agent_badge::{BadgeKind, agent_icon_element, badge_color, badge_for, sidebar_model};
+use crate::app_view::AppView;
+use crate::daemon_client::DaemonPool;
+use crate::i18n::{Language, Tr, tr};
+use crate::settings;
+use crate::spin::Spin;
+use crate::view::TerminalView;
+
+pub use logic::{
+    ComposerAction, PaneMode, PermissionChoice, chat_available, composer_action, effective_mode, interrupt_bytes,
+    permission_keys, should_send,
+};
+
+/// Pause between the pasted prompt and the Enter that submits it: Claude Code's TUI can drop an
+/// Enter that arrives in the same chunk as a bracketed paste.
+const SUBMIT_DELAY: Duration = Duration::from_millis(60);
+/// Width of the centered content column (messages and composer).
+const COLUMN_W: f32 = 760.;
+const TOOLBAR_H: f32 = 30.;
+const SPIN_PERIOD: Duration = Duration::from_millis(1000);
+
+pub struct ChatPane {
+    term: TermId,
+    app: WeakEntity<AppView>,
+    view: Entity<TerminalView>,
+    client: DaemonPool,
+    agent: Option<AgentStatus>,
+    input: Entity<TextareaState>,
+    _input_sub: Subscription,
+}
+
+impl ChatPane {
+    pub fn new(
+        term: TermId,
+        app: WeakEntity<AppView>,
+        view: Entity<TerminalView>,
+        client: DaemonPool,
+        agent: Option<AgentStatus>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let lang = settings::language(cx);
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 8)
+                .submit_on_enter(true)
+                .placeholder(tr(lang, Tr::ChatPlaceholder))
+        });
+        let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::PressEnter { shift, .. } => {
+                if composer_action(true, *shift) == Some(ComposerAction::Send) {
+                    this.send(window, cx);
+                }
+            }
+            _ => {}
+        });
+        Self { term, app, view, client, agent, input, _input_sub: sub }
+    }
+
+    /// Called by the app on every status change of the terminal.
+    pub fn set_agent(&mut self, agent: Option<AgentStatus>, cx: &mut Context<Self>) {
+        if self.agent != agent {
+            self.agent = agent;
+            cx.notify();
+        }
+    }
+
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    fn switch_to_terminal(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let term = self.term;
+        let _ = self.app.update(cx, |app, cx| app.set_pane_mode(term, PaneMode::Terminal, window, cx));
+    }
+
+    /// Types the composer text into the terminal like a paste followed by Enter.
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        if !should_send(&text) {
+            return;
+        }
+        let pasted = self.view.update(cx, |view, cx| view.paste_text(text.trim_end(), cx));
+        if !pasted {
+            return;
+        }
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        let (client, term) = (self.client.clone(), self.term);
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(SUBMIT_DELAY).await;
+            client.send_input(term, b"\r".to_vec());
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn answer(&self, choice: PermissionChoice) {
+        self.client.send_input(self.term, permission_keys(choice).to_vec());
+    }
+
+    fn interrupt(&self) {
+        self.client.send_input(self.term, interrupt_bytes().to_vec());
+    }
+
+    fn render_toolbar(&self, lang: Language, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        let badge = self.agent.as_ref().and_then(badge_for);
+        let state = badge.as_ref().map(|b| {
+            let label = tr(
+                lang,
+                match b.kind {
+                    BadgeKind::Working => Tr::AgentWorking,
+                    BadgeKind::Waiting => Tr::AgentWaiting,
+                    BadgeKind::Done | BadgeKind::SeenDone => Tr::AgentDone,
+                    BadgeKind::Failed => Tr::AgentFailed,
+                },
+            );
+            let color = badge_color(b.kind, false, &theme, palette);
+            h_flex()
+                .flex_shrink_0()
+                .gap_1()
+                .items_center()
+                .child(div().size(px(7.)).rounded_full().bg(color))
+                .child(div().text_size(px(12.)).text_color(color).child(label))
+        });
+        let detail = badge
+            .as_ref()
+            .filter(|b| !matches!(b.kind, BadgeKind::Done | BadgeKind::SeenDone))
+            .and_then(|b| b.detail.clone());
+        let model = self
+            .agent
+            .as_ref()
+            .and_then(|a| sidebar_model(a.model.as_deref(), None));
+        h_flex()
+            .w_full()
+            .h(px(TOOLBAR_H))
+            .flex_shrink_0()
+            .px_2()
+            .gap_2()
+            .items_center()
+            .bg(rgb(palette.panel))
+            .border_b_1()
+            .border_color(rgb(palette.border))
+            .child(agent_icon_element(AgentKind::Claude, 14., theme.foreground, theme.muted_foreground))
+            .children(state)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(palette.muted))
+                    .children(detail),
+            )
+            .children(model.map(|model| {
+                div()
+                    .flex_shrink_0()
+                    .rounded_sm()
+                    .px_1()
+                    .text_size(px(11.))
+                    .text_color(rgb(palette.muted))
+                    .bg(theme.foreground.opacity(0.08))
+                    .child(model)
+            }))
+            .child(
+                Button::new(("chat-to-terminal", self.term))
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(Ic::SquareTerminal).size(px(12.)))
+                    .label(tr(lang, Tr::ChatTerminal))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.switch_to_terminal(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// The message area. The transcript list replaces this placeholder; keep the column width.
+    fn render_body(&self, lang: Language, cx: &mut Context<Self>) -> AnyElement {
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        div()
+            .id(("chat-body", self.term))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(COLUMN_W))
+                    .p(px(16.))
+                    .flex()
+                    .justify_center()
+                    .text_size(px(13.))
+                    .text_color(rgb(palette.muted))
+                    .child(tr(lang, Tr::ChatBodyPlaceholder)),
+            )
+            .into_any_element()
+    }
+
+    fn render_live_strip(&self, detail: Option<String>, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        let color = theme.primary;
+        let size = Size::Size(px(12.));
+        h_flex()
+            .w_full()
+            .max_w(px(COLUMN_W))
+            .px_2()
+            .pb_1()
+            .gap_1p5()
+            .items_center()
+            .text_size(px(12.))
+            .text_color(rgb(palette.muted))
+            .child(Spin::new("chat-live-spin", SPIN_PERIOD, move |fraction| {
+                Icon::new(Ic::LoaderCircle)
+                    .with_size(size)
+                    .text_color(color)
+                    .transform(Transformation::rotate(percentage(fraction)))
+                    .into_any_element()
+            }))
+            .child(div().min_w_0().truncate().children(detail))
+            .into_any_element()
+    }
+
+    /// Warning card shown while Claude waits for a permission. `tool` is the pending tool as
+    /// (name, summary) when the transcript knows it; otherwise `fallback` (the hook detail) is shown.
+    fn render_permission_card(
+        &self,
+        tool: Option<(&str, &str)>,
+        fallback: Option<String>,
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let body: Option<String> = match tool {
+            Some((name, summary)) if summary.trim().is_empty() => Some(name.to_string()),
+            Some((name, summary)) => Some(format!("{name}: {summary}")),
+            None => fallback,
+        };
+        let term = self.term;
+        v_flex()
+            .w_full()
+            .max_w(px(COLUMN_W))
+            .gap_2()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(theme.background.blend(theme.warning.opacity(0.12)))
+            .border_1()
+            .border_color(theme.warning.opacity(0.35))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.foreground)
+                    .child(tr(lang, Tr::ChatNeedsYou)),
+            )
+            .children(body.map(|text| {
+                div().text_size(px(12.)).text_color(theme.muted_foreground).line_clamp(4).child(text)
+            }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(("chat-allow", term))
+                            .primary()
+                            .small()
+                            .label(tr(lang, Tr::ChatAllow))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.answer(PermissionChoice::Allow))),
+                    )
+                    .child(
+                        Button::new(("chat-deny", term))
+                            .ghost()
+                            .small()
+                            .label(tr(lang, Tr::ChatDeny))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.answer(PermissionChoice::Deny))),
+                    )
+                    .child(
+                        Button::new(("chat-open-terminal", term))
+                            .ghost()
+                            .small()
+                            .label(tr(lang, Tr::ChatOpenTerminal))
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.switch_to_terminal(window, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer(&self, working: bool, lang: Language, cx: &mut Context<Self>) -> AnyElement {
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        let term = self.term;
+        let can_send = should_send(self.input.read(cx).value().as_ref());
+        h_flex()
+            .w_full()
+            .max_w(px(COLUMN_W))
+            .gap_2()
+            .p_2()
+            .items_end()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(palette.border))
+            .bg(rgb(palette.panel))
+            .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).bordered(false)))
+            .when(working, |row| {
+                row.child(
+                    Button::new(("chat-stop", term))
+                        .ghost()
+                        .small()
+                        .label(tr(lang, Tr::ChatStop))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.interrupt())),
+                )
+            })
+            .child(
+                Button::new(("chat-send", term))
+                    .primary()
+                    .small()
+                    .icon(Icon::new(Ic::ArrowUp).size(px(14.)))
+                    .tooltip(tr(lang, Tr::ChatSend))
+                    .disabled(!can_send)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx))),
+            )
+            .into_any_element()
+    }
+}
+
+impl Render for ChatPane {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let lang = settings::language(cx);
+        let theme = cx.theme().clone();
+        let badge = self.agent.as_ref().and_then(badge_for);
+        let kind = badge.as_ref().map(|b| b.kind);
+        let detail = badge.and_then(|b| b.detail);
+        let working = kind == Some(BadgeKind::Working);
+        let waiting = kind == Some(BadgeKind::Waiting);
+        let toolbar = self.render_toolbar(lang, cx);
+        let body = self.render_body(lang, cx);
+        let live = working.then(|| self.render_live_strip(detail.clone(), cx));
+        let card = waiting.then(|| self.render_permission_card(None, detail, lang, cx));
+        let composer = self.render_composer(working, lang, cx);
+        v_flex()
+            .id(("chat-pane", self.term))
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .bg(theme.background)
+            .child(toolbar)
+            .child(body)
+            .child(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .pb_3()
+                    .children(live)
+                    .children(card)
+                    .child(composer),
+            )
+    }
+}

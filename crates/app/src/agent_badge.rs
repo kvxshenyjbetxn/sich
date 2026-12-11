@@ -204,7 +204,7 @@ pub fn strip_status_glyphs(title: &str) -> &str {
     }
 }
 
-fn badge_color(kind: BadgeKind, is_worker: bool, theme: &Theme, p: theme::Palette) -> Hsla {
+pub(crate) fn badge_color(kind: BadgeKind, is_worker: bool, theme: &Theme, p: theme::Palette) -> Hsla {
     match kind {
         BadgeKind::Working if is_worker => theme.warning,
         BadgeKind::Working => theme.primary,
