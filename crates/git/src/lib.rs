@@ -8,6 +8,7 @@ pub mod forge;
 mod diff;
 pub mod graph;
 mod history;
+mod ignore;
 mod mutation;
 pub mod pr_checkout;
 mod runner;

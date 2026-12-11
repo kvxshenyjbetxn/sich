@@ -26,6 +26,7 @@ use sich_proto::{GroupId, GroupInfo, PROTO_VERSION, ProjectId, ProjectInfo, Suba
 use crate::agent_badge::{BadgeKind, kind_of, should_flash, should_mark_seen};
 use crate::context_panel::{self, ContextUi};
 use crate::agents_panel::{self, AgentsPanel};
+use crate::files_panel::{self, FilesPanel};
 use crate::images_panel::{self, ImagesUi};
 use crate::daemon_client::{ConnStatus, DEFAULT_COLS, DEFAULT_ROWS, DaemonPool, RestartResult, RestoreData, Snapshot};
 use crate::diff_view::DiffView;
@@ -173,6 +174,7 @@ pub struct AppView {
     pub(crate) ctx_ui: ContextUi,
     pub(crate) images_ui: ImagesUi,
     pub(crate) agents_panel: Entity<AgentsPanel>,
+    pub(crate) files_panel: Entity<FilesPanel>,
     /// What each terminal's agent looked like at the last check (re-read the history on changes).
     agent_seen: HashMap<TermId, agents_panel::SeenAgent>,
     /// Whether the window has focus (kept by the activation observer and `sync`).
@@ -398,6 +400,10 @@ impl AppView {
             agents_panel: {
                 let app = cx.weak_entity();
                 cx.new(|cx| AgentsPanel::new(app, cx))
+            },
+            files_panel: {
+                let app = cx.weak_entity();
+                cx.new(|cx| FilesPanel::new(app, cx))
             },
             agent_seen: HashMap::new(),
             window_active: false,
@@ -638,6 +644,7 @@ impl AppView {
             if active {
                 this.git_panel.update(cx, GitPanel::refresh);
                 this.agents_panel.update(cx, AgentsPanel::on_activated);
+                this.files_panel.update(cx, FilesPanel::on_activated);
                 let now = Instant::now();
                 if should_refresh_on_activation(this.last_activation_refresh, now) {
                     this.last_activation_refresh = Some(now);
@@ -1347,6 +1354,20 @@ impl AppView {
         self.workspace_tabs()?.active()
     }
 
+    /// The file of the active tab of the selected workspace, if that tab is a file tab (the Files
+    /// panel highlights it).
+    pub(crate) fn active_file_path(&self) -> Option<PathBuf> {
+        match &self.active_tab()?.key {
+            TabKey::File(path) => Some(path.clone()),
+            TabKey::Diff(_) | TabKey::Activity(_) => None,
+        }
+    }
+
+    /// The window has focus and is not hidden to the tray.
+    pub(crate) fn is_window_active(&self) -> bool {
+        self.window_active && !self.hidden_to_tray
+    }
+
     fn sync_diff_highlight(&self, cx: &mut Context<Self>) {
         let key = self.active_tab().and_then(|tab| match &tab.key {
             TabKey::Diff(key) => Some(key.clone()),
@@ -1736,6 +1757,7 @@ impl AppView {
         match ks.key.as_str() {
             "t" if app && m.shift => self.new_terminal_here(cx),
             "g" if app && m.shift => self.toggle_right_panel(window, cx),
+            "e" if app && m.shift => self.toggle_files_tab(window, cx),
             "," if app && !m.shift => settings_dialog::open(cx.entity(), window, cx),
             "tab" if cycle => self.cycle(if m.shift { -1 } else { 1 }, window, cx),
             _ => return,
@@ -2384,6 +2406,20 @@ impl AppView {
         self.sidebar_changed(cx);
     }
 
+    /// Ctrl+Shift+E (Cmd+Shift+E on macOS): show the Files tab, or close the panel if it is showing.
+    fn toggle_files_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tab = self.effective_right_tab(cx);
+        match files_panel::files_shortcut_action(self.right_panel.open, tab) {
+            files_panel::FilesShortcut::Close => self.toggle_right_panel(window, cx),
+            files_panel::FilesShortcut::Show => {
+                self.right_panel.open = true;
+                self.right_panel.tab = RightTab::Files;
+                self.sync_right_worktree(cx);
+                self.sidebar_changed(cx);
+            }
+        }
+    }
+
     /// The Claude terminals of the selected workspace and what is focused (Context and Images tabs).
     fn ctx_panel_input(&self) -> context_panel::PanelInput {
         let key = self.ws.selected.clone();
@@ -2426,6 +2462,7 @@ impl AppView {
             RightTab::Images => self.render_images_panel(width, lang, cx),
             RightTab::Agents => self.agents_panel.clone().into_any_element(),
             RightTab::Issues => self.issues_panel.clone().into_any_element(),
+            RightTab::Files => self.files_panel.clone().into_any_element(),
             _ => self.git_panel.clone().into_any_element(),
         };
         let tabs = RightTab::ALL.iter().copied().filter(|&tab| match tab {
@@ -2440,6 +2477,7 @@ impl AppView {
                 RightTab::Images => ("right-tab-images", Ic::Image, Tr::ImgTab),
                 RightTab::Agents => ("right-tab-agents", Ic::Bot, Tr::AgentsTab),
                 RightTab::Issues => ("right-tab-issues", Ic::CircleDot, Tr::IssuesTab),
+                RightTab::Files => ("right-tab-files", Ic::Folder, Tr::FileTreeTab),
             };
             let active = active_tab == tab;
             let dot = glyph
@@ -2683,6 +2721,9 @@ impl AppView {
         });
         let agents_visible = visible && tab == RightTab::Agents;
         self.agents_panel.update(cx, |panel, cx| panel.set_visible(agents_visible, cx));
+        // The root is passed even while hidden (the panel does no work then).
+        let files_visible = visible && tab == RightTab::Files;
+        self.files_panel.update(cx, |panel, cx| panel.set_target(self.ws.selected.path(), files_visible, cx));
     }
 
     /// The "Pull request" tab exists only while the PR section of the selected worktree does.

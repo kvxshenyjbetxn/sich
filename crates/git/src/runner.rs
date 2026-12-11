@@ -94,6 +94,11 @@ impl Repo {
         run(&self.root, &self.env, args, false, stdin, None).map(|_| ())
     }
 
+    /// Read-only command fed through stdin that returns stdout.
+    pub(crate) fn read_stdin(&self, args: &[&str], stdin: &[u8]) -> Result<Vec<u8>, GitError> {
+        run(&self.root, &self.env, args, true, Some(stdin), None).map(|(bytes, _)| bytes)
+    }
+
     /// Mutating command that returns stdout and may set extra environment variables.
     pub(crate) fn write_output(
         &self,
@@ -244,7 +249,7 @@ fn run(
     } else if error.is_empty() {
         Err(GitError::Failed(format!(
             "git {} failed ({status})",
-            args[0]
+            args.iter().find(|arg| !arg.starts_with('-')).unwrap_or(&args[0])
         )))
     } else {
         Err(GitError::Failed(error.to_owned()))

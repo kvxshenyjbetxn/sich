@@ -50,11 +50,13 @@ pub enum RightTab {
     Agents,
     /// GitHub issues of the selected worktree's repository (last in the enum: older session files still parse).
     Issues,
+    /// File tree of the selected worktree (last in the enum: older session files still parse).
+    Files,
 }
 
 impl RightTab {
     /// Tab bar order (independent of the enum order, which only matters for compatibility).
-    pub const ALL: &'static [Self] = &[Self::Git, Self::Issues, Self::Pr, Self::Context, Self::Images, Self::Agents];
+    pub const ALL: &'static [Self] = &[Self::Git, Self::Files, Self::Issues, Self::Pr, Self::Context, Self::Images, Self::Agents];
 
     /// The tab to actually show: the "Pull request" tab exists only while the PR section does,
     /// the "Issues" tab only while the repository is on GitHub; otherwise the panel falls back
@@ -794,7 +796,10 @@ mod tests {
         assert_eq!(RightTab::Pr.effective(false), RightTab::Git);
         assert_eq!(RightTab::Git.effective(true), RightTab::Git);
         assert_eq!(RightTab::Git.effective(false), RightTab::Git);
-        assert_eq!(RightTab::ALL, &[RightTab::Git, RightTab::Issues, RightTab::Pr, RightTab::Context, RightTab::Images, RightTab::Agents]);
+        assert_eq!(
+            RightTab::ALL,
+            &[RightTab::Git, RightTab::Files, RightTab::Issues, RightTab::Pr, RightTab::Context, RightTab::Images, RightTab::Agents]
+        );
         assert_eq!(RightTab::Agents.effective(false), RightTab::Agents);
         assert_eq!(RightTab::Images.effective(false), RightTab::Images);
         assert_eq!(RightTab::Context.effective(false), RightTab::Context);
@@ -830,12 +835,26 @@ mod tests {
         // A session written before the tab existed has no such value and still parses.
         let old = Session::parse(r#"{"right_panel":{"open":false,"tab":"agents"}}"#).unwrap();
         assert_eq!(old.right_panel.tab, RightTab::Agents);
-        assert_eq!(RightTab::ALL[1], RightTab::Issues, "Issues sits between Git and the PR tab");
+        assert_eq!(RightTab::ALL[2], RightTab::Issues, "Issues sits between Files and the PR tab");
         // Falls back to Git while the repository is not on GitHub; other tabs are unaffected.
         assert_eq!(RightTab::Issues.effective_with(true, false), RightTab::Git);
         assert_eq!(RightTab::Issues.effective_with(false, true), RightTab::Issues);
         assert_eq!(RightTab::Pr.effective_with(false, true), RightTab::Git);
         assert_eq!(RightTab::Agents.effective_with(false, false), RightTab::Agents);
+    }
+
+    #[test]
+    fn files_tab_round_trips_and_is_always_available() {
+        let prefs = RightPanelState { tab: RightTab::Files, ..RightPanelState::default() };
+        let json = serde_json::to_string(&Session { right_panel: prefs, ..Default::default() }).unwrap();
+        assert!(json.contains(r#""tab":"files""#), "{json}");
+        assert_eq!(Session::parse(&json).unwrap().right_panel.tab, RightTab::Files);
+        let old = Session::parse(r#"{"right_panel":{"open":true,"tab":"issues"}}"#).unwrap();
+        assert_eq!(old.right_panel.tab, RightTab::Issues);
+        for (pr, issues) in [(true, true), (false, true), (true, false), (false, false)] {
+            assert_eq!(RightTab::Files.effective_with(pr, issues), RightTab::Files);
+        }
+        assert_eq!(RightTab::ALL[1], RightTab::Files, "Files sits right after Git");
     }
 
     #[test]

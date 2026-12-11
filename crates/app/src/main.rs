@@ -25,6 +25,7 @@ mod daemon_restart;
 mod diff_view;
 mod element;
 mod file_doc;
+mod files_panel;
 mod file_view;
 mod fonts;
 mod gateway_host;

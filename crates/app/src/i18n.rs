@@ -754,6 +754,14 @@ pub enum Tr {
     IssuesClaudeOpenFailed,
     IssuesWorktreeStarting,
     IssuesCommandUnsafe,
+    FileTreeTab,
+    FileTreeSelectProject,
+    FileTreeLoading,
+    FileTreeEmptyFolder,
+    FileTreeCollapseAll,
+    FileTreeOpen,
+    FileTreeOpenReadOnly,
+    FileTreeCopyRelativePath,
 }
 
 impl Tr {
@@ -1462,6 +1470,14 @@ impl Tr {
         Tr::IssuesClaudeOpenFailed,
         Tr::IssuesWorktreeStarting,
         Tr::IssuesCommandUnsafe,
+        Tr::FileTreeTab,
+        Tr::FileTreeSelectProject,
+        Tr::FileTreeLoading,
+        Tr::FileTreeEmptyFolder,
+        Tr::FileTreeCollapseAll,
+        Tr::FileTreeOpen,
+        Tr::FileTreeOpenReadOnly,
+        Tr::FileTreeCopyRelativePath,
     ];
 }
 
@@ -4897,6 +4913,46 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Ru => "Не удалось безопасно составить команду Claude для этой задачи.",
             En => "Cannot build a safe Claude command for this issue.",
         },
+        Tr::FileTreeTab => match lang {
+            Uk => "Файли",
+            Ru => "Файлы",
+            En => "Files",
+        },
+        Tr::FileTreeSelectProject => match lang {
+            Uk => "Виберіть проєкт, щоб побачити його файли",
+            Ru => "Выберите проект, чтобы увидеть его файлы",
+            En => "Select a project to see its files",
+        },
+        Tr::FileTreeLoading => match lang {
+            Uk => "Завантаження…",
+            Ru => "Загрузка…",
+            En => "Loading…",
+        },
+        Tr::FileTreeEmptyFolder => match lang {
+            Uk => "Порожня тека",
+            Ru => "Пустая папка",
+            En => "Empty folder",
+        },
+        Tr::FileTreeCollapseAll => match lang {
+            Uk => "Згорнути все",
+            Ru => "Свернуть всё",
+            En => "Collapse all",
+        },
+        Tr::FileTreeOpen => match lang {
+            Uk => "Відкрити",
+            Ru => "Открыть",
+            En => "Open",
+        },
+        Tr::FileTreeOpenReadOnly => match lang {
+            Uk => "Відкрити для перегляду (лише читання)",
+            Ru => "Открыть для просмотра (только чтение)",
+            En => "Open for viewing (read-only)",
+        },
+        Tr::FileTreeCopyRelativePath => match lang {
+            Uk => "Копіювати відносний шлях",
+            Ru => "Копировать относительный путь",
+            En => "Copy relative path",
+        },
     }
 }
 
@@ -5095,6 +5151,15 @@ pub fn plural_form(lang: Language, n: u64) -> PluralForm {
                 _ => PluralForm::Many,
             }
         }
+    }
+}
+
+/// "… N more" row of a truncated directory listing.
+pub fn files_more(lang: Language, n: usize) -> String {
+    match lang {
+        Language::Uk => format!("… ще {n}"),
+        Language::Ru => format!("… ещё {n}"),
+        Language::En => format!("… {n} more"),
     }
 }
 
