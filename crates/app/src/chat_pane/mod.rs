@@ -158,7 +158,8 @@ pub struct ChatPane {
     /// The "ask about selection" pill, when a selection was just made in the message list.
     ask: Option<AskPill>,
     /// A left press began in the message list (the selection to check on release started there).
-    press_in_body: bool,
+    /// Where the left button went down in the message list (window coords), while it is held.
+    press_in_body: Option<(f32, f32)>,
     /// Window bounds of the message list, painted last frame (pill placement).
     body_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// Messages sent from the chat that the transcript does not show yet.
@@ -243,7 +244,7 @@ impl ChatPane {
             copied: None,
             copied_timer: None,
             ask: None,
-            press_in_body: false,
+            press_in_body: None,
             body_bounds: Rc::new(Cell::new(Bounds::default())),
             pending: Vec::new(),
             next_pending_id: 0,
@@ -990,7 +991,7 @@ impl ChatPane {
         let pill = self.render_ask_pill(lang, palette, cx);
         base.on_mouse_down(MouseButton::Left, cx.listener(Self::on_body_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_body_mouse_up))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.press_in_body = false))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.press_in_body = None))
             .child(measure)
             .child(rows)
             .children(jump)

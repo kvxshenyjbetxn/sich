@@ -56,17 +56,15 @@ impl ChatPane {
     }
 
     /// Left button went down in the message list: a selection may start; any open pill goes away.
-    pub(super) fn on_body_mouse_down(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.press_in_body = true;
+    pub(super) fn on_body_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.press_in_body = Some((f32::from(event.position.x), f32::from(event.position.y)));
         self.hide_ask(cx);
     }
 
     /// Left button went up in the message list: when a selection that started in it is left, show
     /// the pill above the point.
     pub(super) fn on_body_mouse_up(&mut self, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.press_in_body) {
-            return;
-        }
+        let Some(down) = self.press_in_body.take() else { return };
         if !TextSelection::has_selection(window, cx) {
             return self.hide_ask(cx);
         }
@@ -77,7 +75,7 @@ impl ChatPane {
         let area = self.body_bounds.get();
         let label = tr(crate::settings::language(cx), Tr::ChatAsk);
         let (x, y) = clip::pill_position(
-            (f32::from(event.position.x), f32::from(event.position.y)),
+            clip::pill_anchor(down, (f32::from(event.position.x), f32::from(event.position.y))),
             (f32::from(area.origin.x), f32::from(area.origin.y), f32::from(area.size.width), f32::from(area.size.height)),
             (clip::pill_width(label), PILL_H),
         );

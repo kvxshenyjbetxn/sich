@@ -126,6 +126,15 @@ pub fn pill_width(label: &str) -> f32 {
     40. + label.chars().count() as f32 * 7.
 }
 
+/// Half a text line: the press/release points sit mid-line, the pill must clear the whole line.
+const HALF_LINE: f32 = 11.;
+
+/// The point the pill is placed above: the release x, and the top of the selection's first line
+/// (the higher of the press and release points), so the pill never covers selected text.
+pub fn pill_anchor(down: (f32, f32), up: (f32, f32)) -> (f32, f32) {
+    (up.0, down.1.min(up.1) - HALF_LINE)
+}
+
 /// Top-left of the pill in the coordinates of `area` = (x, y, w, h): centered over the mouse-up
 /// point `(mx, my)` and just above it, below it when there is no room above, and kept
 /// `PILL_MARGIN` inside the area (pinned to the left edge when the area is narrower than the pill).
@@ -299,6 +308,16 @@ mod tests {
     }
 
     const AREA: (f32, f32, f32, f32) = (100., 50., 600., 400.);
+
+    #[test]
+    fn pill_anchor_is_above_the_first_selected_line() {
+        // Dragged downwards: the press is the top line.
+        assert_eq!(pill_anchor((100., 200.), (300., 260.)), (300., 200. - HALF_LINE));
+        // Dragged upwards: the release is the top line.
+        assert_eq!(pill_anchor((100., 260.), (300., 200.)), (300., 200. - HALF_LINE));
+        // One line.
+        assert_eq!(pill_anchor((100., 230.), (300., 230.)), (300., 230. - HALF_LINE));
+    }
 
     #[test]
     fn pill_sits_centered_above_the_point() {
