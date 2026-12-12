@@ -42,7 +42,7 @@ fn user_text_and_metadata() {
     assert_eq!(t.cwd, Some(PathBuf::from("/w/proj")));
     match &t.items[..] {
         [ChatItem::User(m)] => {
-            assert_eq!((m.text.as_str(), m.images, m.ts_ms), ("hello", 0, Some(1_767_225_601_500)));
+            assert_eq!((m.text.as_str(), m.images.len(), m.ts_ms), ("hello", 0, Some(1_767_225_601_500)));
         }
         other => panic!("{other:?}"),
     }
@@ -192,8 +192,8 @@ fn tool_result_attaches_string_and_blocks() {
     ]);
     assert_eq!(t.items.len(), 2);
     let (ChatItem::Tool(a), ChatItem::Tool(b)) = (&t.items[0], &t.items[1]) else { panic!() };
-    assert_eq!(a.result, Some(ToolResult { text: "out".into(), is_error: false }));
-    assert_eq!(b.result, Some(ToolResult { text: "l1\nl2".into(), is_error: true }));
+    assert_eq!(a.result, Some(ToolResult { text: "out".into(), is_error: false, images: vec![] }));
+    assert_eq!(b.result, Some(ToolResult { text: "l1\nl2".into(), is_error: true, images: vec![] }));
     assert!(t.last_pending_tool().is_none());
 }
 
@@ -327,21 +327,95 @@ fn interrupted_and_compacted_notices() {
     }
 }
 
+const PNG_B64: &str = "iVBORw0KGgo=";
+
+fn img_block(media_type: &str, data: &str) -> Value {
+    json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+}
+
 #[test]
 fn empty_user_message_is_dropped_but_images_count() {
     let t = build(&[
         user("u1", json!("   ")),
         user("u2", json!([])),
-        user("u3", json!([{"type": "text", "text": "look"}, {"type": "image", "source": {}}, {"type": "image", "source": {}}])),
-        user("u4", json!([{"type": "image", "source": {}}])),
+        user("u3", json!([{"type": "text", "text": "look"}, img_block("image/png", PNG_B64), img_block("image/jpeg", PNG_B64)])),
+        user("u4", json!([img_block("image/png", PNG_B64)])),
+        user("u5", json!([{"type": "image", "source": {}}])),
     ]);
     match &t.items[..] {
         [ChatItem::User(a), ChatItem::User(b)] => {
-            assert_eq!((a.text.as_str(), a.images), ("look", 2));
-            assert_eq!((b.text.as_str(), b.images), ("", 1));
+            assert_eq!((a.text.as_str(), a.images.len()), ("look", 2));
+            assert_eq!((b.text.as_str(), b.images.len()), ("", 1));
+            match &a.images[..] {
+                [ChatImage::Data { media_type: m1, bytes: b1 }, ChatImage::Data { media_type: m2, .. }] => {
+                    assert_eq!((m1.as_str(), m2.as_str()), ("image/png", "image/jpeg"));
+                    assert_eq!(&b1[..4], b"\x89PNG");
+                }
+                other => panic!("{other:?}"),
+            }
         }
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn bad_oversized_and_non_image_blocks_are_skipped() {
+    assert!(parse_image_block(&img_block("image/png", "!!not base64!!")).is_none());
+    assert!(parse_image_block(&img_block("image/png", "")).is_none());
+    assert!(parse_image_block(&img_block("text/plain", PNG_B64)).is_none());
+    assert!(parse_image_block(&json!({"type": "image", "source": {"type": "url", "url": "http://x/a.png"}})).is_none());
+    assert!(parse_image_block(&json!({"type": "text", "text": "x"})).is_none());
+    let big = base64::engine::general_purpose::STANDARD.encode(vec![7u8; IMAGE_MAX_BYTES + 1]);
+    assert!(parse_image_block(&img_block("image/png", &big)).is_none());
+    let ok = base64::engine::general_purpose::STANDARD.encode(vec![7u8; IMAGE_MAX_BYTES]);
+    assert!(parse_image_block(&img_block("IMAGE/PNG", &ok)).is_some());
+}
+
+#[test]
+fn image_placeholders_are_stripped_when_images_are_shown() {
+    let t = build(&[user("u1", json!([
+        {"type": "text", "text": "what is this [Image #1]?"},
+        {"type": "text", "text": "[Image #2]"},
+        img_block("image/png", PNG_B64),
+        img_block("image/png", PNG_B64),
+    ]))]);
+    match &t.items[..] {
+        [ChatItem::User(m)] => {
+            assert_eq!(m.text, "what is this ?");
+            assert_eq!(m.images.len(), 2);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(strip_image_placeholders("[Image #12] hi [Image #x] [Image #"), "hi [Image #x] [Image #");
+    // Without a shown image the text stays untouched.
+    let t = build(&[user("u2", json!("see [Image #1]"))]);
+    assert!(matches!(&t.items[..], [ChatItem::User(m)] if m.text == "see [Image #1]" && m.images.is_empty()));
+}
+
+#[test]
+fn image_paths_in_text_become_path_images() {
+    let t = build(&[user("u1", json!("look at \"C:\\My Dir\\a.png\" and /tmp/b.JPG, not notes.txt or rel/c.png"))]);
+    match &t.items[..] {
+        [ChatItem::User(m)] => assert_eq!(
+            m.images,
+            vec![ChatImage::Path(PathBuf::from("C:\\My Dir\\a.png")), ChatImage::Path(PathBuf::from("/tmp/b.JPG"))]
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(image_paths_in_text("plain text without paths").is_empty());
+    assert_eq!(image_paths_in_text("/a/x.png /a/x.png"), vec![PathBuf::from("/a/x.png")]);
+}
+
+#[test]
+fn tool_result_images_are_attached() {
+    let t = build(&[
+        tool_use("a1", "t1", "Read", json!({"file_path": "/w/proj/a.png"})),
+        tool_result("r1", "t1", json!([{"type": "text", "text": "ok"}, img_block("image/png", PNG_B64), img_block("image/png", "@@")]), false),
+    ]);
+    let tool = only_tool(&t);
+    let result = tool.result.as_ref().unwrap();
+    assert_eq!(result.text, "ok");
+    assert_eq!(result.images.len(), 1);
 }
 
 #[test]

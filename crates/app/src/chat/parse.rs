@@ -3,7 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use base64::Engine as _;
 use serde_json::Value;
 
 use super::model::*;
@@ -14,6 +16,8 @@ pub(crate) const RESULT_MAX: usize = 20_000;
 pub(crate) const PRETTY_MAX: usize = 4000;
 pub(crate) const DIFF_MAX: usize = 400;
 const DIFF_CONTEXT: usize = 3;
+/// Images larger than this (decoded) are not shown.
+pub(crate) const IMAGE_MAX_BYTES: usize = 10 * 1024 * 1024;
 
 /// Incrementally builds a `Transcript` from records.
 #[derive(Debug, Default)]
@@ -135,7 +139,7 @@ impl Builder {
         }
         let Some(content) = v.get("message").and_then(|m| m.get("content")) else { return };
         let mut texts: Vec<&str> = Vec::new();
-        let mut images = 0usize;
+        let mut images: Vec<ChatImage> = Vec::new();
         let mut results: Vec<&Value> = Vec::new();
         match content {
             Value::String(s) => texts.push(s),
@@ -149,7 +153,7 @@ impl Builder {
                                     texts.push(t);
                                 }
                             }
-                            Some("image") => images += 1,
+                            Some("image") => images.extend(parse_image_block(block)),
                             Some("tool_result") => results.push(block),
                             _ => {}
                         },
@@ -170,10 +174,15 @@ impl Builder {
         for out in cleaned.outputs {
             self.notice(&format!("{base}#out"), NoticeKind::CommandOutput, out);
         }
-        let text = cleaned.text;
+        let mut text = cleaned.text;
+        if images.is_empty() {
+            images.extend(image_paths_in_text(&text).into_iter().map(ChatImage::Path));
+        } else {
+            text = strip_image_placeholders(&text);
+        }
         if text.starts_with("[Request interrupted by user") {
             self.notice(&format!("{base}#int"), NoticeKind::Interrupted, text);
-        } else if images > 0 || (!text.is_empty() && !is_injected(&text)) {
+        } else if !images.is_empty() || (!text.is_empty() && !is_injected(&text)) {
             let key = self.unique_key(base);
             self.push(ChatItem::User(UserMsg { key, text, images, ts_ms: ts }));
         }
@@ -184,6 +193,10 @@ impl Builder {
         let Some(&idx) = self.tools.get(id) else { return };
         let is_error = block.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let text = cap_result(&block_text(block.get("content")));
+        let images: Vec<ChatImage> = match block.get("content") {
+            Some(Value::Array(blocks)) => blocks.iter().filter_map(parse_image_block).collect(),
+            _ => Vec::new(),
+        };
         let Some(ChatItem::Tool(tool)) = self.transcript.items.get_mut(idx) else { return };
         if let (ToolDetail::Edit { diff, .. }, Some(patch)) = (&mut tool.detail, tool_use_result)
             && !is_error
@@ -193,7 +206,7 @@ impl Builder {
                 *diff = lines;
             }
         }
-        tool.result = Some(ToolResult { text, is_error });
+        tool.result = Some(ToolResult { text, is_error, images });
         self.rev += 1;
     }
 
@@ -272,6 +285,91 @@ impl Builder {
         self.tools.insert(id.to_owned(), self.transcript.items.len());
         self.push(ChatItem::Tool(ToolCall { key, name, summary, detail, result: None }));
     }
+}
+
+/// An `image` block with a base64 source. Anything else (url sources, bad base64, empty or
+/// oversized data, a non-image media type) is skipped.
+fn parse_image_block(block: &Value) -> Option<ChatImage> {
+    if block.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let source = block.get("source")?;
+    if source.get("type").and_then(Value::as_str) != Some("base64") {
+        return None;
+    }
+    let media_type = source.get("media_type").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    if !media_type.starts_with("image/") {
+        return None;
+    }
+    let data = source.get("data").and_then(Value::as_str)?.trim();
+    // Reject before decoding: base64 is 4 chars per 3 bytes.
+    if data.is_empty() || data.len() / 4 * 3 > IMAGE_MAX_BYTES + 3 {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+    if bytes.is_empty() || bytes.len() > IMAGE_MAX_BYTES {
+        return None;
+    }
+    Some(ChatImage::Data { media_type, bytes: Arc::from(bytes) })
+}
+
+/// Removes `[Image #N]` placeholders Claude Code leaves in the text of a pasted image.
+pub(crate) fn strip_image_placeholders(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("[Image #") {
+        let after = &rest[start + "[Image #".len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(']') {
+            out.push_str(&rest[..start]);
+            rest = &after[digits + 1..];
+        } else {
+            out.push_str(&rest[..start + 1]);
+            rest = &rest[start + 1..];
+        }
+    }
+    out.push_str(rest);
+    // A placeholder on its own line leaves blank space behind: trim line ends and the whole.
+    let lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+    lines.join("\n").trim().to_owned()
+}
+
+const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
+
+/// Absolute paths of image files mentioned in a user message (quoted or plain tokens). The
+/// files are not checked here; the renderer skips the missing ones.
+pub(crate) fn image_paths_in_text(text: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |token: &str| {
+        let token = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'));
+        if is_abs_image_path(token) {
+            let path = PathBuf::from(token);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    };
+    let mut rest = text;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(len) = after.find('"') else { break };
+        push(&after[..len]);
+        rest = &after[len + 1..];
+    }
+    // Plain tokens; quoted paths with spaces were handled above (their pieces fail the check).
+    for token in text.split_whitespace() {
+        push(token);
+    }
+    out
+}
+
+fn is_abs_image_path(token: &str) -> bool {
+    let Some((_, ext)) = token.rsplit_once('.') else { return false };
+    if !IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+        return false;
+    }
+    let b = token.as_bytes();
+    token.starts_with('/') || (b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
 }
 
 struct Cleaned {

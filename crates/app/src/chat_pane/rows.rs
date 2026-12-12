@@ -93,6 +93,30 @@ pub fn clip_result(text: &str, show_all: bool) -> ClippedResult {
     ClippedResult { text: kept.join("\n"), hidden: total - RESULT_LINES, total }
 }
 
+/// A row is open when its default state differs from the user's click. `toggled` is the
+/// per-row "differs from the default" flag; the default is the "expand everything" setting.
+pub fn is_open(default_open: bool, toggled: bool) -> bool {
+    default_open != toggled
+}
+
+/// Result lines to show: all of them when everything is expanded or the user asked for all,
+/// else `RESULT_LINES`. (`None` is no clip.)
+pub fn result_clip(expand_all: bool, show_all: bool) -> Option<usize> {
+    (!expand_all && !show_all).then_some(RESULT_LINES)
+}
+
+/// Thumbnail size: the natural size scaled down to `max_w` (never up), aspect kept. Unknown
+/// dimensions give a `max_w` square.
+pub fn fit_width(dims: Option<(u32, u32)>, max_w: f32) -> (f32, f32) {
+    match dims {
+        Some((w, h)) if w > 0 && h > 0 => {
+            let width = (w as f32).min(max_w);
+            (width, (width * h as f32 / w as f32).max(1.))
+        }
+        _ => (max_w, max_w),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TodoStyle {
     pub glyph: &'static str,
@@ -178,7 +202,7 @@ mod tests {
     use crate::chat::{AssistantMsg, Notice, NoticeKind, ThinkingMsg, ToolResult, UserMsg};
 
     fn user(key: &str) -> ChatItem {
-        ChatItem::User(UserMsg { key: key.into(), text: key.into(), images: 0, ts_ms: None })
+        ChatItem::User(UserMsg { key: key.into(), text: key.into(), images: vec![], ts_ms: None })
     }
     fn asst(key: &str, text: &str) -> ChatItem {
         ChatItem::Assistant(AssistantMsg { key: key.into(), markdown: text.into(), model: None, ts_ms: None })
@@ -197,6 +221,31 @@ mod tests {
     }
     fn notice(key: &str) -> ChatItem {
         ChatItem::Notice(Notice { key: key.into(), kind: NoticeKind::Interrupted, text: String::new() })
+    }
+
+    #[test]
+    fn thumbnails_scale_down_only() {
+        assert_eq!(fit_width(Some((1000, 500)), 240.), (240., 120.));
+        assert_eq!(fit_width(Some((100, 50)), 240.), (100., 50.));
+        assert_eq!(fit_width(Some((0, 50)), 240.), (240., 240.));
+        assert_eq!(fit_width(None, 240.), (240., 240.));
+        assert_eq!(fit_width(Some((4000, 1)), 240.).1, 1.);
+    }
+
+    #[test]
+    fn rows_open_by_default_when_expanding_all() {
+        assert!(!is_open(false, false));
+        assert!(is_open(false, true));
+        assert!(is_open(true, false));
+        assert!(!is_open(true, true));
+    }
+
+    #[test]
+    fn results_are_clipped_unless_expanded() {
+        assert_eq!(result_clip(false, false), Some(RESULT_LINES));
+        assert_eq!(result_clip(false, true), None);
+        assert_eq!(result_clip(true, false), None);
+        assert_eq!(result_clip(true, true), None);
     }
 
     #[test]
@@ -275,8 +324,8 @@ mod tests {
         assert_eq!(tool_status(&pending, Some(AgentState::Done)), ToolStatus::Stalled);
         assert_eq!(tool_status(&pending, Some(AgentState::Idle)), ToolStatus::Stalled);
         assert_eq!(tool_status(&pending, None), ToolStatus::Stalled);
-        let ok = tool("k", Some(ToolResult { text: String::new(), is_error: false }));
-        let err = tool("k", Some(ToolResult { text: String::new(), is_error: true }));
+        let ok = tool("k", Some(ToolResult { text: String::new(), is_error: false, images: vec![] }));
+        let err = tool("k", Some(ToolResult { text: String::new(), is_error: true, images: vec![] }));
         // A result wins over the agent state.
         assert_eq!(tool_status(&ok, Some(AgentState::Working)), ToolStatus::Ok);
         assert_eq!(tool_status(&err, Some(AgentState::Waiting)), ToolStatus::Error);
@@ -342,7 +391,7 @@ mod tests {
         let t1 = vec![user("u"), ChatItem::Tool(tool("k", None))];
         let t2 = vec![
             user("u"),
-            ChatItem::Tool(tool("k", Some(ToolResult { text: "r".into(), is_error: false }))),
+            ChatItem::Tool(tool("k", Some(ToolResult { text: "r".into(), is_error: false, images: vec![] }))),
             asst("a", "x"),
         ];
         assert_eq!(diff_items(&t1, &t2), Some(Splice { start: 1, old_len: 1, new_len: 2 }));

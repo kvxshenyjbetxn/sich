@@ -2362,9 +2362,11 @@ impl AppView {
                         }
                     }))
                 };
+                let chat_shown = chat.is_some();
                 let body = body
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                        if this.views.get(&id).is_some_and(|view| {
+                        // The chat pane takes dropped files itself, as attachments.
+                        if !chat_shown && this.views.get(&id).is_some_and(|view| {
                             view.update(cx, |view, cx| view.paste_dropped_paths(paths.paths(), cx))
                         }) {
                             this.activate_terminal(id, window, cx);

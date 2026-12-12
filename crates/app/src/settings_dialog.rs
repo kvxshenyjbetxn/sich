@@ -86,6 +86,22 @@ pub fn open(app: Entity<AppView>, window: &mut Window, cx: &mut App) {
                             ),
                     )
                     .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                Switch::new("chat-expand-all")
+                                    .checked(prefs.chat_expand_all)
+                                    .label(tr(lang, Tr::ChatExpandAll))
+                                    .on_click(|checked, _, cx| settings::set_chat_expand_all(*checked, cx)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(tr(lang, Tr::ChatExpandAllDesc)),
+                            ),
+                    )
+                    .child(
                         Switch::new("usage-limits")
                             .checked(prefs.usage_limits)
                             .label(tr(lang, Tr::UsageLimits))

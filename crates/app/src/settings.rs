@@ -109,6 +109,8 @@ pub struct AppSettings {
     pub phone_sync: bool,
     /// Open Claude terminals in the chat view by default.
     pub chat_default: bool,
+    /// Chat rows (reasoning, tool cards, command output) open fully by default.
+    pub chat_expand_all: bool,
 }
 
 impl Default for AppSettings {
@@ -143,6 +145,7 @@ impl Default for AppSettings {
             worktree_location: WorktreeLocation::default(),
             phone_sync: false,
             chat_default: false,
+            chat_expand_all: false,
         }
     }
 }
@@ -430,6 +433,15 @@ pub fn set_chat_default(enabled: bool, cx: &mut App) {
     }
 }
 
+pub fn set_chat_expand_all(enabled: bool, cx: &mut App) {
+    let mut s = get(cx);
+    if s.chat_expand_all != enabled {
+        s.chat_expand_all = enabled;
+        store(s, cx);
+        cx.refresh_windows();
+    }
+}
+
 pub fn set_github_prs(enabled: bool, cx: &mut App) {
     let mut s = get(cx);
     if s.github_prs != enabled {
@@ -711,6 +723,16 @@ mod tests {
         let on = AppSettings { chat_default: true, ..old };
         let back: AppSettings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(back.chat_default);
+    }
+
+    #[test]
+    fn chat_expand_all_defaults_to_false_and_round_trips() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.chat_expand_all);
+        assert!(!AppSettings::default().chat_expand_all);
+        let on = AppSettings { chat_expand_all: true, ..old };
+        let back: AppSettings = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.chat_expand_all);
     }
 
     #[test]

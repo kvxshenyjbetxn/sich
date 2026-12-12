@@ -13,15 +13,16 @@ use gpui_kit::{
 use sich_proto::{AgentKind, AgentState};
 
 use crate::agent_badge::{agent_icon_element, sidebar_model};
-use crate::chat::{ChatItem, DiffKind, Notice, NoticeKind, ToolCall, ToolDetail, ToolResult};
+use crate::chat::{ChatImage, ChatItem, DiffKind, Notice, NoticeKind, ToolCall, ToolDetail, ToolResult};
 use crate::fonts::UI_MONO;
 use crate::i18n::{Language, Tr, tr};
 use crate::spin::Spin;
 use crate::theme::Palette;
 
 use super::rows::{
-    DIFF_LINES, ToolStatus, clip_result, todo_style, tool_icon, tool_status, user_markdown,
+    DIFF_LINES, ToolStatus, clip_result, is_open, result_clip, todo_style, tool_icon, tool_status, user_markdown,
 };
+use super::images::thumbnail;
 use super::{COLUMN_W, ChatPane, SPIN_PERIOD};
 
 /// Everything a row needs besides the item itself.
@@ -33,6 +34,10 @@ pub struct RowEnv<'a> {
     pub agent_state: Option<AgentState>,
     /// Transcript-wide model, used when a row has none of its own.
     pub model: Option<&'a str>,
+    /// The "expand everything" setting: the default state of thinking rows, tool cards and
+    /// command output.
+    pub expand_all: bool,
+    /// Rows the user toggled away from that default (by item key).
     pub expanded: &'a HashSet<String>,
     pub show_all: &'a HashSet<String>,
 }
@@ -51,7 +56,7 @@ pub fn render_row(
     
 ) -> AnyElement {
     let body = match item {
-        ChatItem::User(m) => user_row(m, env),
+        ChatItem::User(m) => user_row(m, ix, env),
         ChatItem::Assistant(m) => {
             let header = turn_start.then(|| turn_header(m.model.as_deref().or(env.model), env));
             let text = div()
@@ -64,7 +69,7 @@ pub fn render_row(
         }
         ChatItem::Thinking(m) => {
             let header = turn_start.then(|| turn_header(env.model, env));
-            let open = env.expanded.contains(&m.key);
+            let open = is_open(env.expand_all, env.expanded.contains(&m.key));
             let key = m.key.clone();
             let owner = env.owner.clone();
             let muted = rgb(env.palette.muted);
@@ -108,13 +113,21 @@ pub fn render_row(
         .into_any_element()
 }
 
-fn user_row(m: &crate::chat::UserMsg, env: &RowEnv) -> AnyElement {
-    let chip = (m.images > 0).then(|| {
-        div()
-            .text_size(px(11.))
-            .text_color(rgb(env.palette.muted))
-            .child(format!("\u{1F4CE} {}", m.images))
-    });
+/// Max width of an image inside a bubble or a tool result.
+const IMAGE_MAX_W: f32 = 240.;
+
+fn image_strip(images: &[ChatImage], ix: usize) -> Option<AnyElement> {
+    let thumbs: Vec<AnyElement> = images
+        .iter()
+        .take(100)
+        .enumerate()
+        .filter_map(|(j, image)| thumbnail(image, ix * 100 + j, IMAGE_MAX_W))
+        .collect();
+    (!thumbs.is_empty()).then(|| h_flex().w_full().flex_wrap().gap(px(6.)).children(thumbs).into_any_element())
+}
+
+fn user_row(m: &crate::chat::UserMsg, ix: usize, env: &RowEnv) -> AnyElement {
+    let chip = image_strip(&m.images, ix);
     let text = (!m.text.trim().is_empty()).then(|| {
         TextView::markdown(md_id("chat-md", &m.key), SharedString::from(user_markdown(&m.text))).selectable(true)
     });
@@ -197,7 +210,7 @@ fn tool_card(t: &ToolCall, ix: usize, env: &RowEnv) -> AnyElement {
     let palette = env.palette;
     let is_todo = matches!(t.detail, ToolDetail::Todo(_));
     let is_question = matches!(t.detail, ToolDetail::Question(_));
-    let open = is_todo || env.expanded.contains(&t.key);
+    let open = is_todo || is_open(env.expand_all, env.expanded.contains(&t.key));
     let status = tool_status(t, env.agent_state);
     let summary = match (&t.result, is_question) {
         (Some(r), true) if !r.text.trim().is_empty() => crate::agent_history::text::one_line(&r.text, 160),
@@ -366,7 +379,7 @@ fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
 fn result_block(result: &ToolResult, t: &ToolCall, ix: usize, env: &RowEnv) -> AnyElement {
     let all_key = t.key.clone();
     let showing_all = env.show_all.contains(&t.key);
-    let clipped = clip_result(&result.text, showing_all);
+    let clipped = clip_result(&result.text, result_clip(env.expand_all, showing_all).is_none());
     let owner = env.owner.clone();
     let palette = env.palette;
     let mut block = div()
@@ -383,7 +396,7 @@ fn result_block(result: &ToolResult, t: &ToolCall, ix: usize, env: &RowEnv) -> A
     } else {
         block.bg(rgb(palette.bg)).text_color(rgb(palette.muted))
     };
-    let toggle = clipped.collapsible().then(|| {
+    let toggle = (clipped.collapsible() && !env.expand_all).then(|| {
         let label = if showing_all {
             tr(env.lang, Tr::ChatCollapse).to_string()
         } else {
@@ -399,7 +412,14 @@ fn result_block(result: &ToolResult, t: &ToolCall, ix: usize, env: &RowEnv) -> A
                 let _ = owner.update(cx, |pane, cx| pane.toggle_show_all(&all_key, ix, cx));
             })
     });
-    v_flex().w_full().gap(px(4.)).child(block).children(toggle).into_any_element()
+    let text_block = (!result.text.trim().is_empty() || result.images.is_empty()).then_some(block);
+    v_flex()
+        .w_full()
+        .gap(px(4.))
+        .children(text_block)
+        .children(image_strip(&result.images, ix))
+        .children(toggle)
+        .into_any_element()
 }
 
 fn notice_row(n: &Notice, ix: usize, env: &RowEnv) -> AnyElement {
@@ -443,7 +463,7 @@ fn notice_row(n: &Notice, ix: usize, env: &RowEnv) -> AnyElement {
             )
             .into_any_element(),
         NoticeKind::CommandOutput => {
-            let open = env.expanded.contains(&n.key);
+            let open = is_open(env.expand_all, env.expanded.contains(&n.key));
             let (key, owner) = (n.key.clone(), env.owner.clone());
             let first = n.text.lines().next().unwrap_or("").to_string();
             v_flex()

@@ -3,11 +3,13 @@
 //! types into it like the user would.
 
 mod feed;
+mod images;
 mod logic;
 mod render_rows;
 mod rows;
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,10 +17,13 @@ use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Size, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, Focusable as _, FollowMode, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, Task, list,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Focusable as _, FollowMode,
+    Image, InteractiveElement as _, IntoElement, ListAlignment, ListState, ObjectFit, PathPromptOptions, StyledImage as _,
+    Task, img, list,
+   
     ParentElement as _, Render, Styled as _, Subscription, Transformation, WeakEntity, Window, div, percentage,
     px, rgb,
 };
@@ -28,6 +33,7 @@ use crate::agent_badge::{BadgeKind, agent_icon_element, badge_color, badge_for, 
 use crate::app_view::AppView;
 use crate::daemon_client::DaemonPool;
 use crate::chat::{Question, ToolDetail};
+use crate::paste_image;
 use crate::i18n::{Language, Tr, tr};
 use crate::settings;
 use crate::spin::Spin;
@@ -40,7 +46,11 @@ pub use logic::{
     ComposerAction, PaneMode, PermissionChoice, chat_available, composer_action, effective_mode, interrupt_bytes,
     permission_keys, should_send,
 };
-use logic::{QuestionMode, option_key, question_mode};
+use logic::{
+    EFFORT_CHOICES, MODEL_CHOICES, QuestionMode, add_attachments, attachment_name, compose_message,
+    current_effort_choice, current_model_choice, effort_command, is_image_path, model_command, option_key,
+    pickers_enabled, question_mode,
+};
 
 /// Width of the centered content column (messages and composer).
 const COLUMN_W: f32 = 760.;
@@ -48,6 +58,14 @@ const TOOLBAR_H: f32 = 30.;
 const SPIN_PERIOD: Duration = Duration::from_millis(1000);
 /// How often the transcript file is polled while the chat is shown.
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// One entry of a toolbar picker dropdown.
+struct PickerItem {
+    label: String,
+    checked: bool,
+    command: Option<String>,
+    separator_before: bool,
+}
 
 pub struct ChatPane {
     term: TermId,
@@ -60,10 +78,15 @@ pub struct ChatPane {
     list: ListState,
     /// Latest conversation from the background poller.
     snapshot: Option<Arc<Snapshot>>,
-    /// Open thinking blocks, tool cards and command outputs (by item key).
+    /// Thinking blocks, tool cards and command outputs the user toggled away from their default
+    /// state (by item key); the default is the `chat_expand_all` setting.
     expanded: HashSet<String>,
     /// Tool results shown in full (by tool key).
     show_all: HashSet<String>,
+    /// The `chat_expand_all` value the rows were last measured with.
+    expand_all: bool,
+    /// Files attached to the next message (paths are typed into the prompt on send).
+    attachments: Vec<PathBuf>,
     /// The list follows the tail (the user has not scrolled up).
     following: bool,
     /// Dropped (and so cancelled) when the pane leaves chat mode.
@@ -120,6 +143,8 @@ impl ChatPane {
             snapshot: None,
             expanded: HashSet::new(),
             show_all: HashSet::new(),
+            expand_all: settings::get(cx).chat_expand_all,
+            attachments: Vec::new(),
             following: true,
             poller: None,
         };
@@ -234,24 +259,81 @@ impl ChatPane {
         });
     }
 
-    /// Types the composer text into the terminal like a paste followed by Enter.
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
-        if !should_send(&text) {
-            return;
+    /// Types `text` into the terminal like a paste followed by Enter (after `SUBMIT_DELAY`).
+    fn submit(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if !self.view.update(cx, |view, cx| view.paste_text(text, cx)) {
+            return false;
         }
-        let pasted = self.view.update(cx, |view, cx| view.paste_text(text.trim_end(), cx));
-        if !pasted {
-            return;
-        }
-        self.input.update(cx, |input, cx| input.set_value("", window, cx));
         let (client, term) = (self.client.clone(), self.term);
         cx.spawn(async move |_, cx| {
             cx.background_executor().timer(crate::view::SUBMIT_DELAY).await;
             client.send_input(term, b"\r".to_vec());
         })
         .detach();
+        true
+    }
+
+    /// Sends the attachments and the composer text, then clears both.
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        if !should_send(&text, !self.attachments.is_empty()) {
+            return;
+        }
+        let message = compose_message(&self.attachments, &text);
+        if !self.submit(&message, cx) {
+            return;
+        }
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.attachments.clear();
         cx.notify();
+    }
+
+    /// Runs a slash command from a toolbar picker (only while Claude is not working).
+    fn run_command(&mut self, command: Option<String>, cx: &mut Context<Self>) {
+        let enabled = pickers_enabled(self.agent.as_ref().map(|a| a.state));
+        if let Some(command) = command.filter(|_| enabled) {
+            self.submit(&command, cx);
+        }
+    }
+
+    fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        add_attachments(&mut self.attachments, paths);
+        cx.notify();
+    }
+
+    fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.attachments.len() {
+            self.attachments.remove(ix);
+            cx.notify();
+        }
+    }
+
+    /// Opens the native file picker and attaches the chosen files.
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let _ = this.update(cx, |this, cx| this.add_files(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// Saves a pasted clipboard image off the UI thread and attaches the file.
+    fn attach_clipboard_image(&mut self, image: Image, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_executor()
+                .spawn(async move { paste_image::save(&image, &paste_image::paste_dir(), paste_image::now_ms()) })
+                .await;
+            match saved {
+                Ok(path) => {
+                    let _ = this.update(cx, |this, cx| this.add_files(vec![path], cx));
+                }
+                Err(e) => tracing::warn!("cannot attach the clipboard image: {e}"),
+            }
+        })
+        .detach();
     }
 
     fn answer(&self, choice: PermissionChoice) {
@@ -295,10 +377,7 @@ impl ChatPane {
             .as_ref()
             .filter(|b| !matches!(b.kind, BadgeKind::Done | BadgeKind::SeenDone))
             .and_then(|b| b.detail.clone());
-        let model = self
-            .agent
-            .as_ref()
-            .and_then(|a| sidebar_model(a.model.as_deref(), None));
+        let pickers = self.render_pickers(lang, cx);
         h_flex()
             .w_full()
             .h(px(TOOLBAR_H))
@@ -320,16 +399,7 @@ impl ChatPane {
                     .text_color(rgb(palette.muted))
                     .children(detail),
             )
-            .children(model.map(|model| {
-                div()
-                    .flex_shrink_0()
-                    .rounded_sm()
-                    .px_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(palette.muted))
-                    .bg(theme.foreground.opacity(0.08))
-                    .child(model)
-            }))
+            .children(pickers)
             .child(
                 Button::new(("chat-to-terminal", self.term))
                     .ghost()
@@ -338,6 +408,102 @@ impl ChatPane {
                     .label(tr(lang, Tr::ChatTerminal))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.switch_to_terminal(window, cx))),
             )
+            .into_any_element()
+    }
+
+    /// The model and effort dropdowns of the toolbar. Picking one types the slash command into
+    /// the terminal; they are disabled while Claude works or waits.
+    fn render_pickers(&self, lang: Language, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let enabled = pickers_enabled(self.agent.as_ref().map(|a| a.state));
+        let (ctx_model, effort) = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).ctx_ui.view(self.term).map(|v| (v.model_id.clone(), v.effort.clone())))
+            .unwrap_or_default();
+        let hook_model = self.agent.as_ref().and_then(|a| a.model.clone());
+        let transcript_model = self.snapshot.as_ref().and_then(|s| s.transcript.model.clone());
+        let model_id = hook_model.clone().or(ctx_model.clone()).or(transcript_model);
+        let current_model = current_model_choice(model_id.as_deref());
+        let model_label = sidebar_model(hook_model.as_deref(), ctx_model.as_deref());
+        let model_items = MODEL_CHOICES
+            .iter()
+            .map(|c| PickerItem {
+                label: if c.alias == "default" { tr(lang, Tr::ChatModelDefault).to_string() } else { c.label.to_string() },
+                checked: current_model == Some(c.alias),
+                command: model_command(c.alias),
+                separator_before: c.alias == "default",
+            })
+            .collect();
+        let current_effort = current_effort_choice(effort.as_deref());
+        let effort_items = EFFORT_CHOICES
+            .iter()
+            .map(|c| PickerItem {
+                label: if c.alias == "auto" { tr(lang, Tr::ChatEffortAuto).to_string() } else { c.label.to_string() },
+                checked: current_effort == Some(c.alias),
+                command: effort_command(c.alias),
+                separator_before: c.alias == "auto",
+            })
+            .collect();
+        let (model_text, model_known) = match model_label {
+            Some(label) => (label, true),
+            None => (tr(lang, Tr::ChatModelLabel).to_string(), false),
+        };
+        let (effort_text, effort_known) = match effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            Some(e) => (e.to_string(), true),
+            None => (tr(lang, Tr::ChatEffortLabel).to_string(), false),
+        };
+        let tip = |normal: Tr| if enabled { tr(lang, normal) } else { tr(lang, Tr::ChatPickersBusy) };
+        vec![
+            self.picker_button(("chat-model", self.term), model_text, model_known, tip(Tr::ChatModelTip), enabled, model_items, cx),
+            self.picker_button(("chat-effort", self.term), effort_text, effort_known, tip(Tr::ChatEffortTip), enabled, effort_items, cx),
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn picker_button(
+        &self,
+        id: (&'static str, TermId),
+        label: String,
+        known: bool,
+        tooltip: &'static str,
+        enabled: bool,
+        items: Vec<PickerItem>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        let color = if known { cx.theme().foreground } else { rgb(palette.muted).into() };
+        let button = Button::new(id)
+            .ghost()
+            .xsmall()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .text_color(color)
+                    .child(div().text_size(px(11.)).child(label))
+                    .child(Icon::new(Ic::ChevronDown).size(px(11.))),
+            )
+            .tooltip(tooltip);
+        if !enabled {
+            return button.disabled(true).into_any_element();
+        }
+        let pane = cx.weak_entity();
+        button
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for item in &items {
+                    if item.separator_before {
+                        menu = menu.separator();
+                    }
+                    let (pane, command) = (pane.clone(), item.command.clone());
+                    menu = menu.item(PopupMenuItem::new(item.label.clone()).checked(item.checked).on_click(
+                        move |_, _, cx| {
+                            let _ = pane.update(cx, |pane, cx| pane.run_command(command.clone(), cx));
+                        },
+                    ));
+                }
+                menu
+            })
             .into_any_element()
     }
 
@@ -377,6 +543,7 @@ impl ChatPane {
                 owner: owner.downgrade(),
                 agent_state: pane.agent.as_ref().map(|a| a.state),
                 model: snap.transcript.model.as_deref(),
+                expand_all: pane.expand_all,
                 expanded: &pane.expanded,
                 show_all: &pane.show_all,
             };
@@ -557,38 +724,114 @@ impl ChatPane {
         card.child(actions).into_any_element()
     }
 
+    fn render_attachment(&self, ix: usize, path: &PathBuf, lang: Language, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        let remove = Button::new(("chat-attachment-x", ix))
+            .ghost()
+            .xsmall()
+            .icon(Icon::new(Ic::Close).size(px(10.)))
+            .tooltip(tr(lang, Tr::ChatRemoveAttachment))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_attachment(ix, cx)));
+        let body = if is_image_path(path) {
+            div()
+                .size(px(48.))
+                .rounded(px(8.))
+                .overflow_hidden()
+                .bg(rgb(palette.bg))
+                .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+                .into_any_element()
+        } else {
+            h_flex()
+                .h(px(48.))
+                .max_w(px(200.))
+                .px_2()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(8.))
+                .bg(rgb(palette.bg))
+                .child(Icon::new(Ic::File).size(px(14.)).text_color(theme.muted_foreground))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(theme.foreground)
+                        .child(attachment_name(path)),
+                )
+                .into_any_element()
+        };
+        h_flex()
+            .items_start()
+            .gap_0p5()
+            .child(body)
+            .child(remove)
+            .into_any_element()
+    }
+
     fn render_composer(&self, working: bool, lang: Language, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::theme::palette(settings::get(cx).theme);
         let term = self.term;
-        let can_send = should_send(self.input.read(cx).value().as_ref());
-        h_flex()
+        let can_send = should_send(self.input.read(cx).value().as_ref(), !self.attachments.is_empty());
+        let chips = (!self.attachments.is_empty()).then(|| {
+            let chips: Vec<AnyElement> =
+                self.attachments.iter().enumerate().map(|(i, p)| self.render_attachment(i, p, lang, cx)).collect();
+            h_flex().w_full().flex_wrap().gap_2().children(chips)
+        });
+        let weak = cx.weak_entity();
+        let input = Textarea::new(&self.input).appearance(false).bordered(false).on_paste(
+            move |item, window, cx: &mut App| {
+                // A clipboard image becomes an attachment; text falls through to the normal paste.
+                let Some(image) = paste_image::clipboard_image(item).cloned() else { return false };
+                let weak = weak.clone();
+                window.defer(cx, move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| this.attach_clipboard_image(image, cx));
+                });
+                true
+            },
+        );
+        v_flex()
             .w_full()
             .max_w(px(COLUMN_W))
             .gap_2()
             .p_2()
-            .items_end()
             .rounded(px(10.))
             .border_1()
             .border_color(rgb(palette.border))
             .bg(rgb(palette.panel))
-            .child(div().flex_1().min_w_0().child(Textarea::new(&self.input).appearance(false).bordered(false)))
-            .when(working, |row| {
-                row.child(
-                    Button::new(("chat-stop", term))
-                        .ghost()
-                        .small()
-                        .label(tr(lang, Tr::ChatStop))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.interrupt())),
-                )
-            })
+            .children(chips)
             .child(
-                Button::new(("chat-send", term))
-                    .primary()
-                    .small()
-                    .icon(Icon::new(Ic::ArrowUp).size(px(14.)))
-                    .tooltip(tr(lang, Tr::ChatSend))
-                    .disabled(!can_send)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx))),
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_end()
+                    .child(
+                        Button::new(("chat-attach", term))
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(Ic::Paperclip).size(px(14.)))
+                            .tooltip(tr(lang, Tr::ChatAttach))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx))),
+                    )
+                    .child(div().flex_1().min_w_0().child(input))
+                    .when(working, |row| {
+                        row.child(
+                            Button::new(("chat-stop", term))
+                                .ghost()
+                                .small()
+                                .label(tr(lang, Tr::ChatStop))
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.interrupt())),
+                        )
+                    })
+                    .child(
+                        Button::new(("chat-send", term))
+                            .primary()
+                            .small()
+                            .icon(Icon::new(Ic::ArrowUp).size(px(14.)))
+                            .tooltip(tr(lang, Tr::ChatSend))
+                            .disabled(!can_send)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx))),
+                    ),
             )
             .into_any_element()
     }
@@ -596,6 +839,14 @@ impl ChatPane {
 
 impl Render for ChatPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let expand_all = settings::get(cx).chat_expand_all;
+        if expand_all != self.expand_all {
+            // The default state of every row flipped: forget the toggles and measure all rows again.
+            self.expand_all = expand_all;
+            self.expanded.clear();
+            self.show_all.clear();
+            self.list.remeasure_items(0..self.list.item_count());
+        }
         let lang = settings::language(cx);
         let theme = cx.theme().clone();
         let badge = self.agent.as_ref().and_then(badge_for);
@@ -619,6 +870,10 @@ impl Render for ChatPane {
         let composer = self.render_composer(working, lang, cx);
         v_flex()
             .id(("chat-pane", self.term))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_files(paths.paths().to_vec(), cx);
+                cx.stop_propagation();
+            }))
             .size_full()
             .min_w_0()
             .min_h_0()

@@ -1,6 +1,7 @@
 //! Chat view data model.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub(crate) struct Transcript {
@@ -48,8 +49,17 @@ impl ChatItem {
 pub(crate) struct UserMsg {
     pub key: String,
     pub text: String,
-    pub images: usize,
+    pub images: Vec<ChatImage>,
     pub ts_ms: Option<u64>,
+}
+
+/// An image shown in the chat.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ChatImage {
+    /// Decoded from a base64 block of the transcript.
+    Data { media_type: String, bytes: Arc<[u8]> },
+    /// A file on disk (existence is checked when it is rendered).
+    Path(PathBuf),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -150,6 +160,7 @@ pub(crate) struct ToolResult {
     /// Capped at 20_000 chars; a cut result ends with a "…" line.
     pub text: String,
     pub is_error: bool,
+    pub images: Vec<ChatImage>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
