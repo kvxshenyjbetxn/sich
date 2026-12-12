@@ -22,7 +22,7 @@ use crate::spin::Spin;
 use crate::theme::Palette;
 
 use super::rows::{
-    DIFF_LINES, ToolStatus, clip_result, is_open, result_clip, markdown_title, system_icon, system_title, todo_style, tool_icon, tool_status,
+    DIFF_LINES, code_copy_id, code_copy_text, ToolStatus, clip_result, is_open, result_clip, markdown_title, system_icon, system_title, todo_style, tool_icon, tool_status,
     user_markdown,
 };
 use super::images::thumbnail;
@@ -45,6 +45,8 @@ pub struct RowEnv<'a> {
     pub show_all: &'a HashSet<String>,
     /// Key of the row whose copy button shows the check mark.
     pub copied: Option<&'a str>,
+    /// Identity (`code_copy_id`) of the code block whose copy button shows the check mark.
+    pub copied_code: Option<&'a str>,
 }
 
 fn md_id(prefix: &str, key: &str) -> ElementId {
@@ -89,6 +91,51 @@ fn copy_button(group: &SharedString, ix: usize, key: &str, top: f32, right: f32,
         .into_any_element()
 }
 
+/// The markdown of an assistant message. Every fenced code block gets a copy icon and a clickable
+/// language label in its top-right corner (gpui-component's `code_block_actions` hook, which
+/// replaces its own static label).
+fn assistant_markdown(m: &crate::chat::AssistantMsg, env: &RowEnv) -> TextView {
+    let owner = env.owner.clone();
+    let row_key = m.key.clone();
+    let copied_code = env.copied_code.map(str::to_string);
+    let label_color = env.theme.muted_foreground;
+    let copy_label = tr(env.lang, Tr::ChatCopy);
+    let copied_label = tr(env.lang, Tr::ChatCopied);
+    TextView::markdown(md_id("chat-md", &m.key), SharedString::from(m.markdown.clone()))
+        .selectable(true)
+        .code_block_actions(move |block, _, _| {
+            let code = code_copy_text(block.code().as_ref());
+            let id = code_copy_id(&row_key, &code);
+            let copied = copied_code.as_deref() == Some(id.as_str());
+            let copy = {
+                let owner = owner.clone();
+                let (row_key, code) = (row_key.clone(), code.clone());
+                move |cx: &mut gpui_kit::App| {
+                    let (row_key, code) = (row_key.clone(), code.clone());
+                    let _ = owner.update(cx, |pane, cx| pane.copy_code(&row_key, code, cx));
+                }
+            };
+            let label = block.lang().filter(|l| !l.is_empty()).map(|lang| {
+                let copy = copy.clone();
+                div()
+                    .id("code-lang")
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .text_color(label_color)
+                    .child(lang)
+                    .on_click(move |_, _, cx| copy(cx))
+            });
+            h_flex().items_center().gap(px(2.)).children(label).child(
+                Button::new("code-copy")
+                    .ghost()
+                    .xsmall()
+                    .icon(Icon::new(if copied { Ic::Check } else { Ic::Copy }).size(px(12.)))
+                    .tooltip(if copied { copied_label } else { copy_label })
+                    .on_click(move |_, _, cx| copy(cx)),
+            )
+        })
+}
+
 /// One list row: padding, centered column, per-row spacing.
 pub fn render_row(
     item: &ChatItem,
@@ -107,7 +154,7 @@ pub fn render_row(
                 .min_w_0()
                 .text_size(px(13.))
                 .text_color(env.theme.foreground)
-                .child(TextView::markdown(md_id("chat-md", &m.key), SharedString::from(m.markdown.clone())).selectable(true));
+                .child(assistant_markdown(m, env));
             let group = group_name(ix, &m.key);
             v_flex()
                 .relative()

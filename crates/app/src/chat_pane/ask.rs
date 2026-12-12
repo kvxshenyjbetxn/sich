@@ -49,6 +49,21 @@ impl ChatPane {
         cx.notify();
     }
 
+    /// The copy button of a code block in assistant message `row_key`.
+    pub(super) fn copy_code(&mut self, row_key: &str, code: String, cx: &mut Context<Self>) {
+        let id = super::rows::code_copy_id(row_key, &code);
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        self.copied_code = Some(id);
+        self.copied_code_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(COPIED_FLASH_MS)).await;
+            let _ = this.update(cx, |pane, cx| {
+                pane.copied_code = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn hide_ask(&mut self, cx: &mut Context<Self>) {
         if self.ask.take().is_some() {
             cx.notify();

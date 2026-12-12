@@ -260,14 +260,121 @@ pub fn should_send(text: &str, has_attachments: bool) -> bool {
     has_attachments || !text.trim().is_empty()
 }
 
-/// The message typed into the terminal: attachment paths (quoted when needed), then the text.
-pub fn compose_message(attachments: &[PathBuf], text: &str) -> String {
-    let mut parts: Vec<String> = attachments.iter().map(|p| path_text(p)).collect();
-    let text = text.trim_end();
-    if !text.trim().is_empty() {
-        parts.push(text.to_string());
+/// An attached file and the placeholder token that stands for it inside the composer text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub token: String,
+    pub path: PathBuf,
+}
+
+/// The placeholder of the `n`-th (1-based) attachment: `[Image #n]` or `[File #n: name]`.
+pub fn attachment_token(n: usize, path: &Path) -> String {
+    if is_image_path(path) { format!("[Image #{n}]") } else { format!("[File #{n}: {}]", attachment_name(path)) }
+}
+
+/// The text to insert at byte `offset` of `text` for `token`, and how many bytes the caret must
+/// step back from the end of the inserted text so it sits right after the token. A space is added
+/// on a side only when a non-whitespace character touches the token there.
+pub fn token_insertion(text: &str, offset: usize, token: &str) -> (String, usize) {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
     }
-    parts.join(" ")
+    let before = text[..offset].chars().next_back();
+    let after = text[offset..].chars().next();
+    let lead = before.is_some_and(|c| !c.is_whitespace());
+    let trail = after.is_some_and(|c| !c.is_whitespace());
+    let piece = format!("{}{token}{}", if lead { " " } else { "" }, if trail { " " } else { "" });
+    (piece, usize::from(trail))
+}
+
+/// `text` with `token` inserted at byte `offset` (see [`token_insertion`]) and the byte offset of
+/// the caret right after the token.
+#[cfg(test)]
+pub fn insert_token(text: &str, offset: usize, token: &str) -> (String, usize) {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let (piece, back) = token_insertion(text, offset, token);
+    let caret = offset + piece.len() - back;
+    (format!("{}{piece}{}", &text[..offset], &text[offset..]), caret)
+}
+
+/// Byte range to delete to take the first `token` out of `text`, including one neighbouring space
+/// when removing the token alone would leave a double space (or a stray space at an edge).
+pub fn token_removal_range(text: &str, token: &str) -> Option<std::ops::Range<usize>> {
+    if token.is_empty() {
+        return None;
+    }
+    let start = text.find(token)?;
+    let end = start + token.len();
+    let left_space = text[..start].ends_with(' ');
+    let right_space = text[end..].starts_with(' ');
+    Some(if right_space && (left_space || start == 0) {
+        start..end + 1
+    } else if left_space && end == text.len() {
+        start - 1..end
+    } else {
+        start..end
+    })
+}
+
+/// `text` without any occurrence of `token` (tidied like [`token_removal_range`]).
+pub fn remove_token(text: &str, token: &str) -> String {
+    let mut out = text.to_string();
+    while let Some(range) = token_removal_range(&out, token) {
+        out.replace_range(range, "");
+    }
+    out
+}
+
+/// Where a caret at byte `cursor` ends up after `removed` was deleted from the text.
+pub fn cursor_after_removal(cursor: usize, removed: &std::ops::Range<usize>) -> usize {
+    if cursor >= removed.end {
+        cursor - removed.len()
+    } else {
+        cursor.min(removed.start)
+    }
+}
+
+/// Drops the attachments whose token is no longer in `text`. Returns whether anything was dropped.
+pub fn retain_present(attachments: &mut Vec<Attachment>, text: &str) -> bool {
+    let before = attachments.len();
+    attachments.retain(|a| text.contains(a.token.as_str()));
+    attachments.len() != before
+}
+
+/// The text without any attachment token: what the user typed besides the attachments.
+pub fn strip_tokens(attachments: &[Attachment], text: &str) -> String {
+    attachments.iter().fold(text.to_string(), |acc, a| remove_token(&acc, &a.token))
+}
+
+/// The message typed into the terminal: every attachment token of `text` replaced in place by its
+/// path (quoted when needed). Attachments whose token is gone are left out.
+pub fn compose_message(attachments: &[Attachment], text: &str) -> String {
+    // (start, end, attachment) of every token occurrence, in text order, overlaps dropped.
+    let mut hits: Vec<(usize, usize, usize)> = Vec::new();
+    for (i, a) in attachments.iter().enumerate() {
+        if a.token.is_empty() {
+            continue;
+        }
+        hits.extend(text.match_indices(a.token.as_str()).map(|(at, m)| (at, at + m.len(), i)));
+    }
+    hits.sort_unstable();
+    let mut out = String::new();
+    let mut pos = 0;
+    for (start, end, i) in hits {
+        if start < pos {
+            continue;
+        }
+        out.push_str(&text[pos..start]);
+        out.push_str(&path_text(&attachments[i].path));
+        pos = end;
+    }
+    out.push_str(&text[pos..]);
+    let out = out.trim_end();
+    if out.trim().is_empty() { String::new() } else { out.to_string() }
 }
 
 /// File name shown on an attachment chip.
@@ -280,15 +387,6 @@ const IMAGE_EXTS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
 /// Image files get a thumbnail; any other attachment shows an icon and its name.
 pub fn is_image_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-}
-
-/// Adds `new` paths to `list`, skipping duplicates.
-pub fn add_attachments(list: &mut Vec<PathBuf>, new: impl IntoIterator<Item = PathBuf>) {
-    for path in new {
-        if !list.contains(&path) {
-            list.push(path);
-        }
-    }
 }
 
 /// gpui image format of a transcript media type; `None` for formats it cannot render.
@@ -750,15 +848,130 @@ mod tests {
         assert!(should_send("hi", true));
     }
 
+    fn att(token: &str, path: &str) -> Attachment {
+        Attachment { token: token.into(), path: PathBuf::from(path) }
+    }
+
     #[test]
-    fn message_is_paths_then_text() {
-        let a = PathBuf::from("C:\\t\\a.png");
-        let b = PathBuf::from("C:\\My Dir\\b.txt");
+    fn tokens_are_named_by_kind() {
+        assert_eq!(attachment_token(1, Path::new("/x/a.PNG")), "[Image #1]");
+        assert_eq!(attachment_token(12, Path::new("shot.jpeg")), "[Image #12]");
+        assert_eq!(attachment_token(2, Path::new("/x/notes.txt")), "[File #2: notes.txt]");
+        assert_eq!(attachment_token(3, Path::new("/x/my file.rs")), "[File #3: my file.rs]");
+    }
+
+    #[test]
+    fn token_insertion_spacing() {
+        // start, empty, end, after whitespace and newline: no spaces needed
+        assert_eq!(insert_token("", 0, "[T]"), ("[T]".into(), 3));
+        assert_eq!(insert_token("hi ", 3, "[T]"), ("hi [T]".into(), 6));
+        assert_eq!(insert_token("hi\n", 3, "[T]"), ("hi\n[T]".into(), 6));
+        // glued to the previous word
+        assert_eq!(insert_token("hi", 2, "[T]"), ("hi [T]".into(), 6));
+        // glued to the next word
+        assert_eq!(insert_token("hi", 0, "[T]"), ("[T] hi".into(), 3));
+        // in the middle of a word: both sides
+        assert_eq!(insert_token("abcd", 2, "[T]"), ("ab [T] cd".into(), 6));
+        // between two spaces
+        assert_eq!(insert_token("a  b", 2, "[T]"), ("a [T] b".into(), 5));
+        // out of range offsets clamp
+        assert_eq!(insert_token("ab", 99, "[T]"), ("ab [T]".into(), 6));
+    }
+
+    #[test]
+    fn token_insertion_with_utf8_offsets() {
+        let text = "привіт світ";
+        // byte offset inside a two-byte char floors to the boundary
+        let (t, caret) = insert_token(text, 3, "[T]");
+        assert_eq!(t, "п [T] ривіт світ");
+        assert_eq!(&t[..caret], "п [T]");
+        let end = text.len();
+        let (t, caret) = insert_token(text, end, "[T]");
+        assert_eq!(t, "привіт світ [T]");
+        assert_eq!(caret, t.len());
+        let space = "привіт ".len();
+        let (t, caret) = insert_token(text, space, "[T]");
+        assert_eq!(t, "привіт [T] світ");
+        assert_eq!(&t[..caret], "привіт [T]");
+    }
+
+    #[test]
+    fn token_insertion_piece_and_caret_step() {
+        assert_eq!(token_insertion("ab", 1, "[T]"), (" [T] ".to_string(), 1));
+        assert_eq!(token_insertion("a ", 2, "[T]"), ("[T]".to_string(), 0));
+    }
+
+    #[test]
+    fn token_removal_tidies_spaces() {
+        assert_eq!(remove_token("a [T] b", "[T]"), "a b");
+        assert_eq!(remove_token("[T] b", "[T]"), "b");
+        assert_eq!(remove_token("a [T]", "[T]"), "a");
+        assert_eq!(remove_token("[T]", "[T]"), "");
+        assert_eq!(remove_token("a\n[T]\nb", "[T]"), "a\n\nb");
+        assert_eq!(remove_token("a[T]b", "[T]"), "ab");
+        assert_eq!(remove_token("a [T] b [T] c", "[T]"), "a b c");
+        assert_eq!(remove_token("no token", "[T]"), "no token");
+        assert_eq!(remove_token("text", ""), "text");
+        assert_eq!(remove_token("привіт [T] світ", "[T]"), "привіт світ");
+    }
+
+    #[test]
+    fn caret_follows_a_removal() {
+        assert_eq!(cursor_after_removal(10, &(2..5)), 7);
+        assert_eq!(cursor_after_removal(5, &(2..5)), 2);
+        assert_eq!(cursor_after_removal(3, &(2..5)), 2);
+        assert_eq!(cursor_after_removal(1, &(2..5)), 1);
+    }
+
+    #[test]
+    fn attachments_survive_only_with_their_token() {
+        let mut list = vec![att("[Image #1]", "/a.png"), att("[File #2: b.txt]", "/b.txt")];
+        assert!(!retain_present(&mut list, "see [Image #1] and [File #2: b.txt]"));
+        assert_eq!(list.len(), 2);
+        assert!(retain_present(&mut list, "see [Image #1] only"));
+        assert_eq!(list, vec![att("[Image #1]", "/a.png")]);
+        // [Image #1] is not [Image #10]
+        assert!(retain_present(&mut list, "[Image #10]"));
+        assert!(list.is_empty());
+        assert!(!retain_present(&mut list, ""));
+    }
+
+    #[test]
+    fn strip_removes_every_token() {
+        let list = vec![att("[Image #1]", "/a.png"), att("[File #2: b.txt]", "/b.txt")];
+        assert_eq!(strip_tokens(&list, "look [Image #1] at [File #2: b.txt] now"), "look at now");
+        assert_eq!(strip_tokens(&list, "[Image #1]"), "");
+        assert_eq!(strip_tokens(&[], "keep [Image #1]"), "keep [Image #1]");
+    }
+
+    #[test]
+    fn message_has_paths_in_place() {
+        let a = att("[Image #1]", "C:\\t\\a.png");
+        let b = att("[File #2: b.txt]", "C:\\My Dir\\b.txt");
         assert_eq!(compose_message(&[], "hi  \n"), "hi");
-        assert_eq!(compose_message(&[a.clone()], "look"), "C:\\t\\a.png look");
-        assert_eq!(compose_message(&[a.clone(), b.clone()], "x"), "C:\\t\\a.png \"C:\\My Dir\\b.txt\" x");
-        assert_eq!(compose_message(&[b], "  "), "\"C:\\My Dir\\b.txt\"");
-        assert_eq!(compose_message(&[a], ""), "C:\\t\\a.png");
+        assert_eq!(compose_message(&[a.clone()], "look [Image #1] here"), "look C:\\t\\a.png here");
+        assert_eq!(compose_message(&[a.clone()], "[Image #1] look"), "C:\\t\\a.png look");
+        assert_eq!(
+            compose_message(&[a.clone(), b.clone()], "[File #2: b.txt] vs [Image #1]"),
+            "\"C:\\My Dir\\b.txt\" vs C:\\t\\a.png"
+        );
+        assert_eq!(compose_message(&[b.clone()], "[File #2: b.txt] \n"), "\"C:\\My Dir\\b.txt\"");
+        assert_eq!(compose_message(&[a.clone()], "[Image #1]"), "C:\\t\\a.png");
+        // the same token twice is replaced twice
+        assert_eq!(compose_message(&[a.clone()], "[Image #1] [Image #1]"), "C:\\t\\a.png C:\\t\\a.png");
+        // Cyrillic around the token
+        assert_eq!(compose_message(&[a.clone()], "дивись [Image #1] ось"), "дивись C:\\t\\a.png ось");
+    }
+
+    #[test]
+    fn message_drops_missing_tokens_and_keeps_manual_ones() {
+        let a = att("[Image #1]", "/a.png");
+        // attachment whose token is gone is not sent
+        assert_eq!(compose_message(&[a.clone()], "just text"), "just text");
+        assert_eq!(compose_message(&[a.clone()], ""), "");
+        // a token typed by hand without an attachment stays text
+        assert_eq!(compose_message(&[], "see [Image #3]"), "see [Image #3]");
+        assert_eq!(compose_message(&[a], "[Image #3] and [Image #1]"), "[Image #3] and /a.png");
     }
 
     #[test]
@@ -768,9 +981,6 @@ mod tests {
         assert!(!is_image_path(Path::new("a.txt")));
         assert!(!is_image_path(Path::new("png")));
         assert_eq!(attachment_name(Path::new("/x/y/a.png")), "a.png");
-        let mut list = vec![PathBuf::from("/a")];
-        add_attachments(&mut list, [PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/b")]);
-        assert_eq!(list, vec![PathBuf::from("/a"), PathBuf::from("/b")]);
     }
 
     #[test]

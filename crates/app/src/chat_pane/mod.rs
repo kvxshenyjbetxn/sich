@@ -62,7 +62,7 @@ pub use logic::{
     permission_keys, should_send,
 };
 use logic::{
-    EFFORT_CHOICES, KEY_STEP_DELAY, KeyStep, MODEL_CHOICES, QuestionDraft, QuestionMode, add_attachments, attachment_name, chip_effort, chip_model,
+    EFFORT_CHOICES, KEY_STEP_DELAY, KeyStep, MODEL_CHOICES, QuestionDraft, QuestionMode, Attachment, attachment_name, attachment_token, cursor_after_removal, retain_present, strip_tokens, token_insertion, token_removal_range, chip_effort, chip_model,
     compose_message, current_effort_choice, current_model_choice, effort_command, is_image_path,
     last_effort_command, last_model_command_after_reply, model_command, option_key, pickers_enabled, question_mode,
     answer_steps, answers_complete,
@@ -143,7 +143,10 @@ pub struct ChatPane {
     /// The `chat_expand_all` value the rows were last measured with.
     expand_all: bool,
     /// Files attached to the next message (paths are typed into the prompt on send).
-    attachments: Vec<PathBuf>,
+    /// Files attached to the composer, each with the token that stands for it in the text.
+    attachments: Vec<Attachment>,
+    /// Number of the last attachment token handed out (reset when the composer is emptied).
+    attachment_counter: usize,
     /// The open image viewer (lightbox) and the handle that keeps the keyboard while it is open.
     viewer: Option<Viewer>,
     viewer_focus: FocusHandle,
@@ -155,6 +158,9 @@ pub struct ChatPane {
     /// Key of the row whose copy button shows the check mark, and the timer that resets it.
     copied: Option<String>,
     copied_timer: Option<Task<()>>,
+    /// Code block whose copy button flashes (`rows::code_copy_id`).
+    copied_code: Option<String>,
+    copied_code_timer: Option<Task<()>>,
     /// The "ask about selection" pill, when a selection was just made in the message list.
     ask: Option<AskPill>,
     /// A left press began in the message list (the selection to check on release started there).
@@ -236,6 +242,7 @@ impl ChatPane {
             show_all: HashSet::new(),
             expand_all: settings::get(cx).chat_expand_all,
             attachments: Vec::new(),
+            attachment_counter: 0,
             viewer: None,
             viewer_focus: cx.focus_handle(),
             following: true,
@@ -243,6 +250,8 @@ impl ChatPane {
             question_card: None,
             copied: None,
             copied_timer: None,
+            copied_code: None,
+            copied_code_timer: None,
             ask: None,
             press_in_body: None,
             body_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -427,13 +436,14 @@ impl ChatPane {
             self.next_pending_id += 1;
             self.pending.push(PendingMsg {
                 id: self.next_pending_id,
-                text: text.trim().to_string(),
-                images: self.attachments.clone(),
+                text: strip_tokens(&self.attachments, &text).trim().to_string(),
+                images: self.attachments.iter().map(|a| a.path.clone()).collect(),
                 sent_at_ms: pending::now_ms(),
             });
         }
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.attachments.clear();
+        self.attachment_counter = 0;
         if let SlashPlan::SendThenTerminal { command } = plan {
             let lang = settings::language(cx);
             let key = crate::shortcuts::label(crate::shortcuts::IS_MAC, true, "J");
@@ -475,7 +485,13 @@ impl ChatPane {
     fn on_composer_change(&mut self, cx: &mut Context<Self>) {
         self.slash_sel = 0;
         self.slash_scroll.scroll_to_item(0);
-        let starts_with_slash = self.input.read(cx).value().starts_with('/');
+        let text = self.input.read(cx).value();
+        // A deleted token takes its attachment (and chip) with it.
+        retain_present(&mut self.attachments, &text);
+        if self.attachments.is_empty() && text.is_empty() {
+            self.attachment_counter = 0;
+        }
+        let starts_with_slash = text.starts_with('/');
         if starts_with_slash {
             self.ensure_slash_scan(cx);
         }
@@ -570,39 +586,70 @@ impl ChatPane {
         }
     }
 
-    fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        add_attachments(&mut self.attachments, paths);
+    /// Attaches the files (skipping ones already attached) and puts their tokens into the text at
+    /// the caret, one after another.
+    fn add_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        for path in paths {
+            if self.attachments.iter().any(|a| a.path == path) {
+                continue;
+            }
+            self.attachment_counter += 1;
+            let token = attachment_token(self.attachment_counter, &path);
+            let (text, cursor) = {
+                let input = self.input.read(cx);
+                (input.value(), input.cursor())
+            };
+            let (piece, back) = token_insertion(&text, cursor, &token);
+            self.attachments.push(Attachment { token, path });
+            self.input.update(cx, |input, cx| {
+                input.insert(piece, window, cx);
+                if back > 0 {
+                    let caret = input.cursor() - back;
+                    input.set_selected_range(caret..caret, cx);
+                }
+            });
+        }
         cx.notify();
     }
 
-    fn remove_attachment(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.attachments.len() {
-            self.attachments.remove(ix);
-            cx.notify();
+    /// Removes a chip together with its token (and the extra space around it) from the composer.
+    fn remove_attachment(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.attachments.len() {
+            return;
         }
+        let token = self.attachments.remove(ix).token;
+        while let Some(range) = token_removal_range(&self.input.read(cx).value(), &token) {
+            self.input.update(cx, |input, cx| {
+                let cursor = cursor_after_removal(input.cursor(), &range);
+                input.set_selected_range(range, cx);
+                input.replace("", window, cx);
+                input.set_selected_range(cursor..cursor, cx);
+            });
+        }
+        cx.notify();
     }
 
     /// Opens the native file picker and attaches the chosen files.
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |this, cx| this.add_files(paths, cx));
+                let _ = this.update_in(cx, |this, window, cx| this.add_files(paths, window, cx));
             }
         })
         .detach();
     }
 
     /// Saves a pasted clipboard image off the UI thread and attaches the file.
-    fn attach_clipboard_image(&mut self, image: Image, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn attach_clipboard_image(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
             let saved = cx
                 .background_executor()
                 .spawn(async move { paste_image::save(&image, &paste_image::paste_dir(), paste_image::now_ms()) })
                 .await;
             match saved {
                 Ok(path) => {
-                    let _ = this.update(cx, |this, cx| this.add_files(vec![path], cx));
+                    let _ = this.update_in(cx, |this, window, cx| this.add_files(vec![path], window, cx));
                 }
                 Err(e) => tracing::warn!("cannot attach the clipboard image: {e}"),
             }
@@ -972,6 +1019,7 @@ impl ChatPane {
                 expanded: &pane.expanded,
                 show_all: &pane.show_all,
                 copied: pane.copied.as_deref(),
+                copied_code: pane.copied_code.as_deref(),
             };
             let turn_start = snap.turn_starts.get(ix).copied().unwrap_or(false);
             render_row(item, ix, ix + 1 == snap.transcript.items.len(), turn_start, &env)
@@ -1340,9 +1388,9 @@ impl ChatPane {
                 let tip = tr(lang, Tr::ChatRemoveAttachment);
                 move |window, cx| Tooltip::new(tip).build(window, cx)
             })
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                this.remove_attachment(ix, cx);
+                this.remove_attachment(ix, window, cx);
             }))
             .child(Icon::new(Ic::Close).size(px(10.)).text_color(rgb(0xffffff)));
         let body = match image_pos {
@@ -1516,13 +1564,14 @@ impl ChatPane {
         let chips = (!self.attachments.is_empty()).then(|| {
             // The viewer walks through the image attachments only.
             let images: Vec<ChatImage> =
-                self.attachments.iter().filter(|p| is_image_path(p)).cloned().map(ChatImage::Path).collect();
+                self.attachments.iter().filter(|a| is_image_path(&a.path)).map(|a| ChatImage::Path(a.path.clone())).collect();
             let mut next_image = 0;
             let chips: Vec<AnyElement> = self
                 .attachments
                 .iter()
                 .enumerate()
-                .map(|(i, p)| {
+                .map(|(i, a)| {
+                    let p = &a.path;
                     let pos = is_image_path(p).then(|| {
                         next_image += 1;
                         next_image - 1
@@ -1538,8 +1587,8 @@ impl ChatPane {
                 // A clipboard image becomes an attachment; text falls through to the normal paste.
                 let Some(image) = paste_image::clipboard_image(item).cloned() else { return false };
                 let weak = weak.clone();
-                window.defer(cx, move |_, cx| {
-                    let _ = weak.update(cx, |this, cx| this.attach_clipboard_image(image, cx));
+                window.defer(cx, move |window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.attach_clipboard_image(image, window, cx));
                 });
                 true
             },
@@ -1568,7 +1617,7 @@ impl ChatPane {
                             .small()
                             .icon(Icon::new(Ic::Paperclip).size(px(16.)))
                             .tooltip(tr(lang, Tr::ChatAttach))
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx))),
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.pick_files(window, cx))),
                     ))
                     .child(
                         div()
@@ -1670,8 +1719,8 @@ impl Render for ChatPane {
         let viewer = self.render_viewer(lang, window, cx);
         v_flex()
             .id(("chat-pane", self.term))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_files(paths.paths().to_vec(), cx);
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.add_files(paths.paths().to_vec(), window, cx);
                 cx.stop_propagation();
             }))
             .on_key_down(cx.listener(Self::on_pane_key_down))

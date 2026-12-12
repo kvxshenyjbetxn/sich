@@ -197,8 +197,38 @@ pub fn plan_reader(
     }
 }
 
+/// What a code block's copy button puts on the clipboard: the code without the newline the fence
+/// leaves at its end.
+pub fn code_copy_text(code: &str) -> String {
+    code.trim_end_matches(['\n', '\r']).to_string()
+}
+
+/// Identity of a code block for the "copied" flash: row key plus the code (identical blocks of one
+/// row flash together, which is fine).
+pub fn code_copy_id(row_key: &str, code: &str) -> String {
+    format!("{row_key}\u{1}{code}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn code_copy_drops_only_the_trailing_newlines() {
+        assert_eq!(code_copy_text("ls -la\n"), "ls -la");
+        assert_eq!(code_copy_text("a\r\n"), "a");
+        assert_eq!(code_copy_text("a\n\nb\n\n"), "a\n\nb");
+        assert_eq!(code_copy_text("  indented\n"), "  indented");
+        assert_eq!(code_copy_text(""), "");
+        assert_eq!(code_copy_text("\n"), "");
+    }
+
+    #[test]
+    fn code_copy_ids_differ_per_row_and_code() {
+        assert_ne!(code_copy_id("a", "x"), code_copy_id("b", "x"));
+        assert_ne!(code_copy_id("a", "x"), code_copy_id("a", "y"));
+        assert_eq!(code_copy_id("a", "x"), code_copy_id("a", "x"));
+        assert_ne!(code_copy_id("a", "bx"), code_copy_id("ab", "x"));
+    }
+
     use super::*;
     use crate::chat::{AssistantMsg, Notice, NoticeKind, ThinkingMsg, ToolResult, UserMsg};
 

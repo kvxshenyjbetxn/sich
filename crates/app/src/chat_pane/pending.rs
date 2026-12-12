@@ -41,8 +41,13 @@ pub fn should_track(text: &str, has_attachments: bool) -> bool {
 pub fn matches(pending: &PendingMsg, item: &UserMsg) -> bool {
     let item_text = normalize(&item.text);
     let needle = normalize(&pending.text);
-    if !needle.is_empty() {
-        return item_text.contains(&needle);
+    if !needle.is_empty() && item_text.contains(&needle) {
+        return true;
+    }
+    // Attachment paths sit in the middle of the sent text, so the typed text alone may not appear
+    // as one piece; the files then decide.
+    if !needle.is_empty() && pending.images.is_empty() {
+        return false;
     }
     // Attachments only: the message carries the file paths (or shows them as images).
     !item.images.is_empty()
@@ -201,5 +206,17 @@ mod tests {
         assert!(!is_queued(Some(AgentState::Done)));
         assert!(!is_queued(Some(AgentState::Idle)));
         assert!(!is_queued(None));
+    }
+
+    #[test]
+    fn typed_text_split_by_an_inline_path_still_matches_by_file() {
+        let mut p = pm(1, "look at this", 100);
+        p.images = vec![PathBuf::from("/tmp/shot.png")];
+        let split = UserMsg { key: "k".into(), text: "look /tmp/shot.png at this".into(), images: vec![], ts_ms: Some(200) };
+        assert!(matches(&p, &split));
+        let other = UserMsg { key: "k".into(), text: "something else".into(), images: vec![], ts_ms: Some(200) };
+        assert!(!matches(&p, &other));
+        // no attachments: the text must appear as one piece
+        assert!(!matches(&pm(1, "look at this", 100), &split));
     }
 }
