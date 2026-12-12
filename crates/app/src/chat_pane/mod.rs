@@ -54,6 +54,8 @@ use logic::{
 
 /// Width of the centered content column (messages and composer).
 const COLUMN_W: f32 = 760.;
+/// Height of one line of the composer's textarea (its padding included).
+const COMPOSER_LINE_H: f32 = 32.;
 const TOOLBAR_H: f32 = 30.;
 const SPIN_PERIOD: Duration = Duration::from_millis(1000);
 /// How often the transcript file is polled while the chat is shown.
@@ -821,6 +823,9 @@ impl ChatPane {
                 true
             },
         );
+        // Buttons sit in slots as tall as one input line, so they line up with the text of a
+        // one-line prompt and stay on the last line when the prompt grows.
+        let slot = |el: Button| h_flex().h(px(COMPOSER_LINE_H)).flex_shrink_0().items_center().child(el);
         v_flex()
             .w_full()
             .max_w(px(COLUMN_W))
@@ -836,33 +841,33 @@ impl ChatPane {
                     .w_full()
                     .gap_2()
                     .items_end()
-                    .child(
+                    .child(slot(
                         Button::new(("chat-attach", term))
                             .ghost()
-                            .xsmall()
-                            .icon(Icon::new(Ic::Paperclip).size(px(14.)))
+                            .small()
+                            .icon(Icon::new(Ic::Paperclip).size(px(16.)))
                             .tooltip(tr(lang, Tr::ChatAttach))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx))),
-                    )
+                    ))
                     .child(div().flex_1().min_w_0().child(input))
                     .when(working, |row| {
-                        row.child(
+                        row.child(slot(
                             Button::new(("chat-stop", term))
                                 .ghost()
                                 .small()
                                 .label(tr(lang, Tr::ChatStop))
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.interrupt())),
-                        )
+                        ))
                     })
-                    .child(
+                    .child(slot(
                         Button::new(("chat-send", term))
                             .primary()
                             .small()
-                            .icon(Icon::new(Ic::ArrowUp).size(px(14.)))
+                            .icon(Icon::new(Ic::ArrowUp).size(px(16.)))
                             .tooltip(tr(lang, Tr::ChatSend))
                             .disabled(!can_send)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx))),
-                    ),
+                    )),
             )
             .into_any_element()
     }
