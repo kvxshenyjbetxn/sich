@@ -8,7 +8,7 @@ use sich_proto::AgentState;
 
 use crate::chat::{ChatItem, UserMsg};
 
-use super::logic::attachment_name;
+use super::logic::{attachment_name, strip_paste_markers};
 
 /// A pending message older than this is dropped (it was lost or never reached the agent).
 pub const EXPIRY_MS: u64 = 10 * 60 * 1000;
@@ -39,8 +39,8 @@ pub fn should_track(text: &str, has_attachments: bool) -> bool {
 
 /// Whether the transcript user message `item` is the pending message.
 pub fn matches(pending: &PendingMsg, item: &UserMsg) -> bool {
-    let item_text = normalize(&item.text);
-    let needle = normalize(&pending.text);
+    let item_text = normalize(&strip_paste_markers(&item.text));
+    let needle = normalize(&strip_paste_markers(&pending.text));
     if !needle.is_empty() && item_text.contains(&needle) {
         return true;
     }
@@ -118,6 +118,14 @@ mod tests {
     fn normalizes_whitespace() {
         assert_eq!(normalize("  a \n\t b  "), "a b");
         assert_eq!(normalize(""), "");
+    }
+
+    #[test]
+    fn wrapped_paste_resolves_the_whole_pending_prompt() {
+        let mut pending = vec![pm(1, "before\nhello\nafter", 100)];
+        let echo = user("before\n<pasted_content id=\"a1\">\nhello\n</pasted_content id=\"a1\">\nafter", Some(101));
+        assert!(resolve(&mut pending, &[echo]));
+        assert!(pending.is_empty());
     }
 
     #[test]

@@ -32,7 +32,7 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Size, Sizabl
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, MouseButton, MouseUpEvent, Pixels, canvas, Context, Entity, ExternalPaths, Focusable as _, FollowMode,
     Image, InteractiveElement as _, IntoElement, StatefulInteractiveElement as _, ListAlignment, ListState, ObjectFit, PathPromptOptions, StyledImage as _,
-    Task, img, list,
+    SharedString, Task, img, list,
    
     ParentElement as _, Render, Styled as _, Subscription, Transformation, WeakEntity, Window, div, percentage,
     FocusHandle, FontWeight, ScrollHandle, px, rgb, rgba,
@@ -432,6 +432,7 @@ impl ChatPane {
     /// Sends the attachments and the composer text, then clears both.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
+        self.sync_attachments(&text);
         if !should_send(&text, !self.attachments.is_empty()) {
             return;
         }
@@ -454,9 +455,7 @@ impl ChatPane {
                 sent_at_ms: pending::now_ms(),
             });
         }
-        self.input.update(cx, |input, cx| input.set_value("", window, cx));
-        self.attachments.clear();
-        self.attachment_counter = 0;
+        self.set_composer_text("", window, cx);
         if let SlashPlan::SendThenTerminal { command } = plan {
             let lang = settings::language(cx);
             let key = crate::shortcuts::label(crate::shortcuts::IS_MAC, true, "J");
@@ -480,8 +479,7 @@ impl ChatPane {
             }
         };
         self.note = Some((tr(lang, key).to_string(), Instant::now()));
-        self.input.update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
+        self.set_composer_text("", window, cx);
     }
 
     // ---- slash command suggestions ----
@@ -495,15 +493,19 @@ impl ChatPane {
         slash::suggestions(&self.catalog, &text).into_iter().cloned().collect()
     }
 
+    // Textarea's set_value suppresses InputEvent::Change. Also check before rendering or sending.
+    fn sync_attachments(&mut self, text: &str) {
+        retain_present(&mut self.attachments, text);
+        if text.is_empty() {
+            self.attachment_counter = 0;
+        }
+    }
+
     fn on_composer_change(&mut self, cx: &mut Context<Self>) {
         self.slash_sel = 0;
         self.slash_scroll.scroll_to_item(0);
         let text = self.input.read(cx).value();
-        // A deleted token takes its attachment (and chip) with it.
-        retain_present(&mut self.attachments, &text);
-        if self.attachments.is_empty() && text.is_empty() {
-            self.attachment_counter = 0;
-        }
+        self.sync_attachments(&text);
         let starts_with_slash = text.starts_with('/');
         if starts_with_slash {
             self.ensure_slash_scan(cx);
@@ -622,6 +624,7 @@ impl ChatPane {
                 }
             });
         }
+        self.sync_attachments(&self.input.read(cx).value());
         cx.notify();
     }
 
@@ -639,6 +642,7 @@ impl ChatPane {
                 input.set_selected_range(cursor..cursor, cx);
             });
         }
+        self.sync_attachments(&self.input.read(cx).value());
         cx.notify();
     }
 
@@ -1369,7 +1373,7 @@ impl ChatPane {
 
     /// One chip above the composer. Images are big thumbnails that open the viewer (`image_pos` is
     /// the place among the image attachments); other files get an icon and a name. A round x badge
-    /// shows on hover and removes the attachment.
+    /// stays visible above the preview and removes the attachment.
     fn render_attachment(
         &self,
         ix: usize,
@@ -1381,9 +1385,8 @@ impl ChatPane {
     ) -> AnyElement {
         let theme = cx.theme().clone();
         let palette = crate::theme::palette(settings::get(cx).theme);
-        let group = format!("chat-att-{}-{ix}", self.term);
         let badge = div()
-            .id(("chat-attachment-x", ix))
+            .id(SharedString::from(format!("chat-attachment-x-{}-{ix}", self.term)))
             .absolute()
             .top(px(4.))
             .right(px(4.))
@@ -1395,8 +1398,6 @@ impl ChatPane {
             .justify_center()
             .cursor_pointer()
             .occlude()
-            .invisible()
-            .group_hover(group.clone(), |s| s.visible())
             .tooltip({
                 let tip = tr(lang, Tr::ChatRemoveAttachment);
                 move |window, cx| Tooltip::new(tip).build(window, cx)
@@ -1446,7 +1447,7 @@ impl ChatPane {
                 )
                 .into_any_element(),
         };
-        div().id(("chat-attachment", ix)).relative().group(group).child(body).child(badge).into_any_element()
+        div().id(("chat-attachment", ix)).relative().child(body).child(badge).into_any_element()
     }
 
     /// The suggestion list above the composer.
@@ -1569,10 +1570,12 @@ impl ChatPane {
         )
     }
 
-    fn render_composer(&self, working: bool, lang: Language, cx: &mut Context<Self>) -> AnyElement {
+    fn render_composer(&mut self, working: bool, lang: Language, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::theme::palette(settings::get(cx).theme);
         let term = self.term;
-        let can_send = should_send(self.input.read(cx).value().as_ref(), !self.attachments.is_empty());
+        let text = self.input.read(cx).value();
+        self.sync_attachments(&text);
+        let can_send = should_send(&text, !self.attachments.is_empty());
         let popup_open = !self.slash_items(cx).is_empty();
         let chips = (!self.attachments.is_empty()).then(|| {
             // The viewer walks through the image attachments only.
