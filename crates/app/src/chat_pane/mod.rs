@@ -2,6 +2,8 @@
 //! and composer. The `claude` CLI keeps running in the PTY; the chat only reads its status and
 //! types into it like the user would.
 
+mod ask;
+mod clip;
 mod feed;
 mod images;
 mod logic;
@@ -9,8 +11,10 @@ mod render_rows;
 mod rows;
 mod viewer;
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,7 +26,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Size, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Focusable as _, FollowMode,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, MouseButton, MouseUpEvent, Pixels, canvas, Context, Entity, ExternalPaths, Focusable as _, FollowMode,
     Image, InteractiveElement as _, IntoElement, StatefulInteractiveElement as _, ListAlignment, ListState, ObjectFit, PathPromptOptions, StyledImage as _,
     Task, img, list,
    
@@ -41,6 +45,7 @@ use crate::settings;
 use crate::spin::Spin;
 use crate::view::TerminalView;
 
+use ask::AskPill;
 use feed::{Feed, FeedInput, Snapshot, Update};
 use images::file_dims;
 use render_rows::{RowEnv, render_row};
@@ -134,6 +139,15 @@ pub struct ChatPane {
     /// Dropped (and so cancelled) when the pane leaves chat mode.
     poller: Option<Task<()>>,
     question_card: Option<QuestionCard>,
+    /// Key of the row whose copy button shows the check mark, and the timer that resets it.
+    copied: Option<String>,
+    copied_timer: Option<Task<()>>,
+    /// The "ask about selection" pill, when a selection was just made in the message list.
+    ask: Option<AskPill>,
+    /// A left press began in the message list (the selection to check on release started there).
+    press_in_body: bool,
+    /// Window bounds of the message list, painted last frame (pill placement).
+    body_bounds: Rc<Cell<Bounds<Pixels>>>,
 }
 
 impl ChatPane {
@@ -172,6 +186,7 @@ impl ChatPane {
                     pane.following = following;
                     cx.notify();
                 }
+                pane.hide_ask(cx);
             });
         });
         let mut pane = Self {
@@ -194,6 +209,11 @@ impl ChatPane {
             following: true,
             poller: None,
             question_card: None,
+            copied: None,
+            copied_timer: None,
+            ask: None,
+            press_in_body: false,
+            body_bounds: Rc::new(Cell::new(Bounds::default())),
         };
         pane.set_active(true, cx);
         pane
@@ -761,6 +781,7 @@ impl ChatPane {
                 expand_all: pane.expand_all,
                 expanded: &pane.expanded,
                 show_all: &pane.show_all,
+                copied: pane.copied.as_deref(),
             };
             let turn_start = snap.turn_starts.get(ix).copied().unwrap_or(false);
             render_row(item, ix, ix + 1 == snap.transcript.items.len(), turn_start, &env)
@@ -775,7 +796,17 @@ impl ChatPane {
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.jump_to_end(cx))),
             )
         });
-        base.child(rows).children(jump).into_any_element()
+        let bounds = self.body_bounds.clone();
+        let measure = canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full();
+        let pill = self.render_ask_pill(lang, palette, cx);
+        base.on_mouse_down(MouseButton::Left, cx.listener(Self::on_body_mouse_down))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_body_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, _| this.press_in_body = false))
+            .child(measure)
+            .child(rows)
+            .children(jump)
+            .children(pill)
+            .into_any_element()
     }
 
     fn render_live_strip(&self, detail: Option<String>, cx: &mut Context<Self>) -> AnyElement {
@@ -1204,6 +1235,7 @@ impl Render for ChatPane {
             self.list.remeasure_items(0..self.list.item_count());
         }
         let lang = settings::language(cx);
+        self.drop_stale_ask(window, cx);
         let theme = cx.theme().clone();
         let badge = self.agent.as_ref().and_then(badge_for);
         let kind = badge.as_ref().map(|b| b.kind);
@@ -1235,6 +1267,7 @@ impl Render for ChatPane {
                 this.add_files(paths.paths().to_vec(), cx);
                 cx.stop_propagation();
             }))
+            .on_key_down(cx.listener(Self::on_pane_key_down))
             .size_full()
             .min_w_0()
             .min_h_0()

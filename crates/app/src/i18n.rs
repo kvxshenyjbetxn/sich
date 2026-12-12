@@ -804,6 +804,10 @@ pub enum Tr {
     ChatInterrupted,
     ChatHistoryTruncated,
     ChatTodoEmpty,
+    ChatCopy,
+    ChatCopied,
+    ChatAsk,
+    ChatAskTooltip,
 }
 
 impl Tr {
@@ -1562,6 +1566,10 @@ impl Tr {
         Tr::ChatInterrupted,
         Tr::ChatHistoryTruncated,
         Tr::ChatTodoEmpty,
+        Tr::ChatCopy,
+        Tr::ChatCopied,
+        Tr::ChatAsk,
+        Tr::ChatAskTooltip,
     ];
 }
 
@@ -5206,6 +5214,26 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Uk => "Розмова з'явиться тут, щойно Claude запише першу репліку",
             Ru => "Разговор появится здесь, как только Claude запишет первую реплику",
             En => "The conversation will appear here once Claude writes its first message",
+        },
+        Tr::ChatCopy => match lang {
+            Uk => "Копіювати",
+            Ru => "Копировать",
+            En => "Copy",
+        },
+        Tr::ChatCopied => match lang {
+            Uk => "Скопійовано",
+            Ru => "Скопировано",
+            En => "Copied",
+        },
+        Tr::ChatAsk => match lang {
+            Uk => "Запитати",
+            Ru => "Спросить",
+            En => "Ask",
+        },
+        Tr::ChatAskTooltip => match lang {
+            Uk => "Запитати Claude про виділене",
+            Ru => "Спросить Claude о выделенном",
+            En => "Ask Claude about the selection",
         },
         Tr::ChatThinking => match lang {
             Uk => "Думав…",

@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName as Ic;
+use gpui_kit::base::SelectableText;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{Icon, Size, Sizable as _, Theme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -40,10 +42,50 @@ pub struct RowEnv<'a> {
     /// Rows the user toggled away from that default (by item key).
     pub expanded: &'a HashSet<String>,
     pub show_all: &'a HashSet<String>,
+    /// Key of the row whose copy button shows the check mark.
+    pub copied: Option<&'a str>,
 }
 
 fn md_id(prefix: &str, key: &str) -> ElementId {
     ElementId::Name(format!("{prefix}-{key}").into())
+}
+
+/// Plain text the window selection can select and copy. Colors and fonts come from the parent.
+fn sel(prefix: &str, key: &str, text: impl Into<SharedString>) -> SelectableText {
+    SelectableText::new(md_id(prefix, key), text)
+}
+
+fn group_name(ix: usize, key: &str) -> SharedString {
+    format!("chat-row-{ix}-{key}").into()
+}
+
+/// The copy button in the corner of a row: invisible until the row (its `group`) is hovered, and
+/// out of the layout flow. After a click it shows a check mark for a moment.
+fn copy_button(group: &SharedString, ix: usize, key: &str, top: f32, right: f32, env: &RowEnv) -> AnyElement {
+    let copied = env.copied == Some(key);
+    let owner = env.owner.clone();
+    let key_owned = key.to_string();
+    let label = tr(env.lang, if copied { Tr::ChatCopied } else { Tr::ChatCopy });
+    div()
+        .absolute()
+        .top(px(top))
+        .right(px(right))
+        .rounded(px(6.))
+        .bg(rgb(env.palette.panel))
+        .opacity(if copied { 1. } else { 0. })
+        .group_hover(group.clone(), |style| style.opacity(1.))
+        .child(
+            Button::new(md_id("chat-copy", key))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(if copied { Ic::Check } else { Ic::Copy }).size(px(12.)))
+                .tooltip(label)
+                .on_click(move |_, _, cx| {
+                    let key = key_owned.clone();
+                    let _ = owner.update(cx, |pane, cx| pane.copy_row(ix, &key, cx));
+                }),
+        )
+        .into_any_element()
 }
 
 /// One list row: padding, centered column, per-row spacing.
@@ -65,7 +107,16 @@ pub fn render_row(
                 .text_size(px(13.))
                 .text_color(env.theme.foreground)
                 .child(TextView::markdown(md_id("chat-md", &m.key), SharedString::from(m.markdown.clone())).selectable(true));
-            v_flex().w_full().gap(px(4.)).children(header).child(text).into_any_element()
+            let group = group_name(ix, &m.key);
+            v_flex()
+                .relative()
+                .group(group.clone())
+                .w_full()
+                .gap(px(4.))
+                .children(header)
+                .child(text)
+                .child(copy_button(&group, ix, &m.key, 0., 0., env))
+                .into_any_element()
         }
         ChatItem::Thinking(m) => {
             let header = turn_start.then(|| turn_header(env.model, env));
@@ -92,7 +143,13 @@ pub fn render_row(
                 .children(header)
                 .child(toggle)
                 .when(open, |col| {
-                    col.child(div().pl(px(16.)).text_size(px(12.)).text_color(muted).child(m.text.clone()))
+                    col.child(
+                        div()
+                            .pl(px(16.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(sel("chat-think-text", &m.key, m.text.clone())),
+                    )
                 })
                 .into_any_element()
         }
@@ -138,12 +195,15 @@ fn user_row(m: &crate::chat::UserMsg, ix: usize, env: &RowEnv) -> AnyElement {
     let text = (!m.text.trim().is_empty()).then(|| {
         TextView::markdown(md_id("chat-md", &m.key), SharedString::from(user_markdown(&m.text))).selectable(true)
     });
+    let group = group_name(ix, &m.key);
     div()
         .w_full()
         .flex()
         .justify_end()
         .child(
             v_flex()
+                .relative()
+                .group(group.clone())
                 .max_w(relative(0.8))
                 .min_w_0()
                 .gap_1()
@@ -154,7 +214,8 @@ fn user_row(m: &crate::chat::UserMsg, ix: usize, env: &RowEnv) -> AnyElement {
                 .text_size(px(13.))
                 .text_color(env.theme.foreground)
                 .children(text)
-                .children(chip),
+                .children(chip)
+                .child(copy_button(&group, ix, &m.key, 2., 2., env)),
         )
         .into_any_element()
 }
@@ -169,7 +230,7 @@ fn turn_header(model: Option<&str>, env: &RowEnv) -> AnyElement {
         .into_any_element()
 }
 
-fn mono_block(text: impl Into<SharedString>, env: &RowEnv) -> gpui_kit::Div {
+fn mono_block(id: ElementId, text: impl Into<SharedString>, env: &RowEnv) -> gpui_kit::Div {
     div()
         .w_full()
         .min_w_0()
@@ -180,11 +241,16 @@ fn mono_block(text: impl Into<SharedString>, env: &RowEnv) -> gpui_kit::Div {
         .font_family(UI_MONO)
         .text_size(px(11.5))
         .text_color(env.theme.foreground)
-        .child(text.into())
+        .child(SelectableText::new(id, text))
 }
 
-fn muted_line(text: impl Into<SharedString>, env: &RowEnv) -> gpui_kit::Div {
-    div().w_full().min_w_0().text_size(px(11.5)).text_color(rgb(env.palette.muted)).child(text.into())
+fn muted_line(id: ElementId, text: impl Into<SharedString>, env: &RowEnv) -> gpui_kit::Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .text_size(px(11.5))
+        .text_color(rgb(env.palette.muted))
+        .child(SelectableText::new(id, text))
 }
 
 fn status_element(status: ToolStatus, ix: usize, env: &RowEnv) -> Option<AnyElement> {
@@ -256,7 +322,10 @@ fn tool_card(t: &ToolCall, ix: usize, env: &RowEnv) -> AnyElement {
                 .child(summary),
         )
         .children(status_element(status, ix, env));
+    let group = group_name(ix, &t.key);
     let mut card = v_flex()
+        .relative()
+        .group(group.clone())
         .w_full()
         .min_w_0()
         .rounded(px(8.))
@@ -264,7 +333,8 @@ fn tool_card(t: &ToolCall, ix: usize, env: &RowEnv) -> AnyElement {
         .border_color(rgb(palette.border))
         .bg(rgb(palette.panel))
         .overflow_hidden()
-        .child(header);
+        .child(header)
+        .child(copy_button(&group, ix, &t.key, 2., 30., env));
     if open {
         card = card.child(
             v_flex()
@@ -284,16 +354,18 @@ fn tool_card(t: &ToolCall, ix: usize, env: &RowEnv) -> AnyElement {
 
 fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
     let palette = env.palette;
+    // Every text of the card gets its own element id (`<tool key>:<n>`).
+    let id = |n: usize| md_id("chat-tool-sel", &format!("{}:{n}", t.key));
     match &t.detail {
         ToolDetail::Bash { command, description } => {
-            let mut out = vec![mono_block(command.clone(), env).into_any_element()];
+            let mut out = vec![mono_block(id(0), command.clone(), env).into_any_element()];
             if let Some(desc) = description.as_deref().filter(|d| !d.trim().is_empty()) {
-                out.push(muted_line(desc.to_string(), env).into_any_element());
+                out.push(muted_line(id(1), desc.to_string(), env).into_any_element());
             }
             out
         }
         ToolDetail::Edit { path, diff } => {
-            let rows = diff.iter().take(DIFF_LINES).map(|line| {
+            let rows = diff.iter().take(DIFF_LINES).enumerate().map(|(n, line)| {
                 let (prefix, bg) = match line.kind {
                     DiffKind::Add => ("+ ", Some(env.theme.green.opacity(0.18))),
                     DiffKind::Del => ("- ", Some(env.theme.red.opacity(0.18))),
@@ -304,7 +376,7 @@ fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
                     .px(px(8.))
                     .when_some(bg, |d, bg| d.bg(bg))
                     .when(bg.is_none(), |d| d.text_color(rgb(palette.muted)))
-                    .child(format!("{prefix}{}", line.text))
+                    .child(SelectableText::new(id(100 + n), format!("{prefix}{}", line.text)))
             });
             let block = v_flex()
                 .w_full()
@@ -317,28 +389,35 @@ fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
                 .text_color(env.theme.foreground)
                 .children(rows)
                 .when(diff.len() > DIFF_LINES, |b| b.child(div().px(px(8.)).child("\u{2026}")));
-            vec![muted_line(path.clone(), env).into_any_element(), block.into_any_element()]
+            vec![muted_line(id(0), path.clone(), env).into_any_element(), block.into_any_element()]
         }
         ToolDetail::Write { path, .. } | ToolDetail::Read { path } => {
-            vec![muted_line(path.clone(), env).into_any_element()]
+            vec![muted_line(id(0), path.clone(), env).into_any_element()]
         }
         ToolDetail::Search { pattern, path } => {
-            let mut out = vec![mono_block(pattern.clone(), env).into_any_element()];
+            let mut out = vec![mono_block(id(0), pattern.clone(), env).into_any_element()];
             if let Some(path) = path.as_deref().filter(|p| !p.is_empty()) {
-                out.push(muted_line(path.to_string(), env).into_any_element());
+                out.push(muted_line(id(1), path.to_string(), env).into_any_element());
             }
             out
         }
         ToolDetail::Task { description, prompt, .. } => vec![
-            div().w_full().text_size(px(12.)).text_color(env.theme.foreground).child(description.clone()).into_any_element(),
-            muted_line(prompt.clone(), env).line_clamp(12).into_any_element(),
+            div()
+                .w_full()
+                .text_size(px(12.))
+                .text_color(env.theme.foreground)
+                .child(SelectableText::new(id(0), description.clone()))
+                .into_any_element(),
+            muted_line(id(1), prompt.clone(), env).line_clamp(12).into_any_element(),
         ],
-        ToolDetail::Web { target } => vec![muted_line(target.clone(), env).into_any_element()],
+        ToolDetail::Web { target } => vec![muted_line(id(0), target.clone(), env).into_any_element()],
         ToolDetail::Question(questions) => questions
             .iter()
-            .map(|q| {
+            .enumerate()
+            .map(|(qi, q)| {
                 let options = q.options.iter().enumerate().map(|(i, o)| {
                     muted_line(
+                        id(1000 + qi * 100 + i),
                         match &o.description {
                             Some(d) => format!("{}. {} \u{2014} {d}", i + 1, o.label),
                             None => format!("{}. {}", i + 1, o.label),
@@ -349,7 +428,13 @@ fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
                 v_flex()
                     .w_full()
                     .gap(px(2.))
-                    .child(div().w_full().text_size(px(12.)).text_color(env.theme.foreground).child(q.question.clone()))
+                    .child(
+                        div()
+                            .w_full()
+                            .text_size(px(12.))
+                            .text_color(env.theme.foreground)
+                            .child(SelectableText::new(id(1000 + qi * 100 + 99), q.question.clone())),
+                    )
                     .children(options)
                     .into_any_element()
             })
@@ -358,14 +443,14 @@ fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
             if input_pretty.trim().is_empty() {
                 Vec::new()
             } else {
-                vec![mono_block(input_pretty.clone(), env).into_any_element()]
+                vec![mono_block(id(0), input_pretty.clone(), env).into_any_element()]
             }
         }
         ToolDetail::Todo(items) => {
             if items.is_empty() {
-                return vec![muted_line(tr(env.lang, Tr::ChatTodoEmpty), env).into_any_element()];
+                return vec![muted_line(id(0), tr(env.lang, Tr::ChatTodoEmpty), env).into_any_element()];
             }
-            let rows = items.iter().map(|item| {
+            let rows = items.iter().enumerate().map(|(n, item)| {
                 let style = todo_style(item.status);
                 h_flex()
                     .w_full()
@@ -376,7 +461,7 @@ fn tool_body(t: &ToolCall, env: &RowEnv) -> Vec<AnyElement> {
                     .when(style.bold, |r| r.font_weight(FontWeight::SEMIBOLD))
                     .when(style.strike, |r| r.line_through())
                     .child(div().flex_shrink_0().child(style.glyph))
-                    .child(div().min_w_0().child(item.text.clone()))
+                    .child(div().min_w_0().child(SelectableText::new(id(100 + n), item.text.clone())))
             });
             vec![v_flex().w_full().gap(px(3.)).children(rows).into_any_element()]
         }
@@ -397,7 +482,7 @@ fn result_block(result: &ToolResult, t: &ToolCall, ix: usize, env: &RowEnv) -> A
         .rounded(px(6.))
         .font_family(UI_MONO)
         .text_size(px(11.5))
-        .child(clipped.text.clone());
+        .child(SelectableText::new(md_id("chat-result-sel", &t.key), clipped.text.clone()));
     block = if result.is_error {
         block.bg(env.theme.red.opacity(0.14)).text_color(env.theme.red)
     } else {
@@ -432,12 +517,13 @@ fn result_block(result: &ToolResult, t: &ToolCall, ix: usize, env: &RowEnv) -> A
 fn notice_row(n: &Notice, ix: usize, env: &RowEnv) -> AnyElement {
     let muted = rgb(env.palette.muted);
     let line = |label: String, color: gpui_kit::Hsla| {
+        let text = sel("chat-notice-sel", &n.key, label);
         h_flex()
             .w_full()
             .gap_2()
             .items_center()
             .child(div().flex_1().h(px(1.)).bg(rgb(env.palette.border)))
-            .child(div().flex_shrink_0().max_w(relative(0.8)).text_size(px(11.)).text_color(color).child(label))
+            .child(div().flex_shrink_0().max_w(relative(0.8)).text_size(px(11.)).text_color(color).child(text))
             .child(div().flex_1().h(px(1.)).bg(rgb(env.palette.border)))
             .into_any_element()
     };
@@ -451,7 +537,7 @@ fn notice_row(n: &Notice, ix: usize, env: &RowEnv) -> AnyElement {
             .justify_center()
             .text_size(px(11.))
             .text_color(env.theme.red)
-            .child(n.text.clone())
+            .child(sel("chat-notice-sel", &n.key, n.text.clone()))
             .into_any_element(),
         NoticeKind::SlashCommand => div()
             .w_full()
@@ -466,7 +552,7 @@ fn notice_row(n: &Notice, ix: usize, env: &RowEnv) -> AnyElement {
                     .font_family(UI_MONO)
                     .text_size(px(11.5))
                     .text_color(env.theme.foreground)
-                    .child(n.text.clone()),
+                    .child(sel("chat-notice-sel", &n.key, n.text.clone())),
             )
             .into_any_element(),
         NoticeKind::CommandOutput => {
@@ -491,7 +577,9 @@ fn notice_row(n: &Notice, ix: usize, env: &RowEnv) -> AnyElement {
                             let _ = owner.update(cx, |pane, cx| pane.toggle_expanded(&key, ix, cx));
                         }),
                 )
-                .when(open, |col| col.child(mono_block(n.text.clone(), env).text_color(muted)))
+                .when(open, |col| {
+                    col.child(mono_block(md_id("chat-notice-sel", &n.key), n.text.clone(), env).text_color(muted))
+                })
                 .into_any_element()
         }
     }
