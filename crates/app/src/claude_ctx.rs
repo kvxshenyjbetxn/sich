@@ -206,6 +206,8 @@ pub(crate) struct CtxView {
     pub model: Option<String>,
     /// Raw model id (status `model_id`, else the mod snapshot's model), for the sidebar fallback.
     pub model_id: Option<String>,
+    /// The status line's display name of the model ("Opus 5.5"), when it gave one.
+    pub model_name: Option<String>,
     pub effort: Option<String>,
     pub updated_ms: u64,
     pub categories: Vec<Category>,
@@ -311,6 +313,7 @@ pub(crate) fn merge(session_id: &str, status: Option<&StatusFile>, modf: Option<
         max,
         model,
         model_id,
+        model_name: status.and_then(|s| non_blank(&s.model_name)),
         effort: status.and_then(|s| non_blank(&s.effort)),
         updated_ms,
         categories,
@@ -752,6 +755,7 @@ mod tests {
         assert_eq!(both.max, Some(1_000_000));
         assert_eq!(both.model.as_deref(), Some("Opus 5.5"));
         assert_eq!(both.model_id.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(both.model_name.as_deref(), Some("Opus 5.5"));
         assert_eq!(both.effort.as_deref(), Some("high"));
         assert_eq!(both.updated_ms, 3000);
         assert!(both.detailed);
@@ -766,6 +770,7 @@ mod tests {
         assert_eq!(only_mod.max, Some(1_000_000));
         assert_eq!(only_mod.model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(only_mod.model_id.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(only_mod.model_name, None);
         assert_eq!(only_mod.cost_usd, None);
 
         assert!(merge("abc", None, None).is_none());

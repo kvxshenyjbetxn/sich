@@ -78,6 +78,16 @@ fn h(hex: u32) -> Hsla {
     rgb(hex).into()
 }
 
+/// A filled (primary) button under the mouse: visibly lighter than the accent.
+fn hover_shade(c: Hsla) -> Hsla {
+    Hsla { l: (c.l + 0.08).min(1.0), ..c }
+}
+
+/// A filled (primary) button while pressed: a bit darker than the accent.
+fn active_shade(c: Hsla) -> Hsla {
+    Hsla { l: (c.l - 0.06).max(0.0), ..c }
+}
+
 /// Applies the theme from the settings global and repaints every window.
 pub fn apply(cx: &mut App) {
     let kind = settings::get(cx).theme;
@@ -163,13 +173,13 @@ pub fn apply(cx: &mut App) {
 
         // Primary / ring / buttons.
         c.primary = accent;
-        c.primary_hover = accent.opacity(0.9);
-        c.primary_active = accent.opacity(0.8);
+        c.primary_hover = hover_shade(accent);
+        c.primary_active = active_shade(accent);
         c.primary_foreground = accent_text;
         c.ring = accent;
         c.button_primary = accent;
-        c.button_primary_hover = accent.opacity(0.9);
-        c.button_primary_active = accent.opacity(0.8);
+        c.button_primary_hover = hover_shade(accent);
+        c.button_primary_active = active_shade(accent);
         c.button_primary_foreground = accent_text;
         c.secondary = hover;
         c.secondary_hover = active;
@@ -193,4 +203,28 @@ pub fn apply(cx: &mut App) {
         c.switch_thumb = text;
     });
     cx.refresh_windows();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn primary_button_states_are_visibly_different() {
+        for kind in ThemeKind::ALL {
+            let accent = h(palette(kind).accent);
+            let (hover, active) = (hover_shade(accent), active_shade(accent));
+            assert!(hover.l - accent.l >= 0.05, "{kind:?} hover too close to the accent");
+            assert!(accent.l - active.l >= 0.05, "{kind:?} pressed too close to the accent");
+            assert_eq!((hover.h, hover.s, hover.a), (accent.h, accent.s, accent.a));
+        }
+    }
+
+    #[test]
+    fn shades_stay_in_range() {
+        let white = Hsla { h: 0., s: 0., l: 1., a: 1. };
+        let black = Hsla { h: 0., s: 0., l: 0., a: 1. };
+        assert_eq!(hover_shade(white).l, 1.);
+        assert_eq!(active_shade(black).l, 0.);
+    }
 }

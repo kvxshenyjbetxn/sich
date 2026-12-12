@@ -2,6 +2,7 @@
 
 mod agent_badge;
 mod agent_history;
+mod chat;
 mod agent_hooks;
 mod agents_panel;
 mod app_menu;
@@ -9,6 +10,7 @@ mod app_view;
 mod assets;
 #[cfg(test)]
 mod build_paths;
+mod chat_pane;
 mod claude_ctx;
 mod claude_images;
 mod cli;

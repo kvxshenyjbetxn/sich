@@ -24,6 +24,7 @@ use sich_orch::auto_close::{AutoClose, countdown_seconds, due_for_close};
 use sich_proto::{GroupId, GroupInfo, PROTO_VERSION, ProjectId, ProjectInfo, SubagentActivityKey, TermId, TerminalInfo};
 
 use crate::agent_badge::{BadgeKind, kind_of, should_flash, should_mark_seen};
+use crate::chat_pane::{ChatPane, PaneMode, chat_available, effective_mode};
 use crate::context_panel::{self, ContextUi};
 use crate::agents_panel::{self, AgentsPanel};
 use crate::files_panel::{self, FilesPanel};
@@ -139,6 +140,10 @@ pub(crate) enum TabView {
 pub struct AppView {
     pub(crate) client: DaemonPool,
     views: HashMap<TermId, Entity<TerminalView>>,
+    /// Per-terminal pane mode chosen by the user (in memory; missing = the default).
+    pane_modes: HashMap<TermId, PaneMode>,
+    /// Chat views of terminals shown (or once shown) in chat mode.
+    chat_panes: HashMap<TermId, Entity<ChatPane>>,
     terminal_layouts: HashMap<WorkspaceKey, Layout<TermId>>,
     dragged_terminal: Option<TermId>,
     workspace_tabs: HashMap<WorkspaceKey, WorkspaceTabs<TabKey, TabView>>,
@@ -365,6 +370,8 @@ impl AppView {
         Self {
             client,
             views: HashMap::new(),
+            pane_modes: HashMap::new(),
+            chat_panes: HashMap::new(),
             terminal_layouts: HashMap::new(),
             dragged_terminal: None,
             workspace_tabs: HashMap::new(),
@@ -497,7 +504,7 @@ impl AppView {
             self.client.send_input(pointer.term, orch_watch::bracketed_paste(&pointer.text));
             let (client, term) = (self.client.clone(), pointer.term);
             cx.spawn(async move |_, cx| {
-                cx.background_executor().timer(orch_watch::ENTER_DELAY).await;
+                cx.background_executor().timer(crate::view::SUBMIT_DELAY).await;
                 client.send_input(term, b"\r".to_vec());
             })
             .detach();
@@ -1296,6 +1303,56 @@ impl AppView {
         self.select_terminal(id, !self.standalone_quick_tab(id), window, cx);
     }
 
+    /// The mode a pane really shows (chat only for a live Claude terminal).
+    pub(crate) fn pane_mode_of(&self, entry: &crate::daemon_client::TermEntry, cx: &gpui_kit::App) -> PaneMode {
+        let available = chat_available(entry.info.agent.as_ref(), entry.info.exited.is_some());
+        effective_mode(self.pane_modes.get(&entry.info.id).copied(), available, settings::get(cx).chat_default)
+    }
+
+    /// `Some(current mode)` when the terminal can switch between terminal and chat, else `None`.
+    pub(crate) fn chat_toggle_state(&self, id: TermId, cx: &gpui_kit::App) -> Option<PaneMode> {
+        let snap = self.client.snapshot();
+        let entry = snap.terminals.iter().find(|entry| entry.info.id == id)?;
+        chat_available(entry.info.agent.as_ref(), entry.info.exited.is_some()).then(|| self.pane_mode_of(entry, cx))
+    }
+
+    fn ensure_chat_pane(&mut self, id: TermId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chat_panes.contains_key(&id) {
+            return;
+        }
+        let Some(view) = self.views.get(&id).cloned() else { return };
+        let agent = self.client.snapshot().terminals.iter().find(|entry| entry.info.id == id)
+            .and_then(|entry| entry.info.agent.clone());
+        let (app, client) = (cx.entity().downgrade(), self.client.clone());
+        let chat = cx.new(|cx| ChatPane::new(id, app, view, client, agent, window, cx));
+        self.chat_panes.insert(id, chat);
+    }
+
+    /// Switches a pane between the terminal and the chat view and focuses what it now shows.
+    pub(crate) fn set_pane_mode(&mut self, id: TermId, mode: PaneMode, window: &mut Window, cx: &mut Context<Self>) {
+        if mode == PaneMode::Chat && self.chat_toggle_state(id, cx).is_none() {
+            return;
+        }
+        self.pane_modes.insert(id, mode);
+        if mode == PaneMode::Chat {
+            self.ensure_chat_pane(id, window, cx);
+        }
+        if let Some(chat) = self.chat_panes.get(&id) {
+            chat.update(cx, |chat, cx| chat.set_active(mode == PaneMode::Chat, cx));
+        }
+        self.activate_terminal(id, window, cx);
+        if mode == PaneMode::Chat && let Some(chat) = self.chat_panes.get(&id) {
+            chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pane_mode(&mut self, id: TermId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mode) = self.chat_toggle_state(id, cx) {
+            self.set_pane_mode(id, mode.toggled(), window, cx);
+        }
+    }
+
     fn select_terminal(&mut self, id: TermId, put_in_layout: bool, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.ws.selected.clone();
         if let Some(layout) = self.terminal_layouts.get_mut(&key) {
@@ -1758,6 +1815,10 @@ impl AppView {
             "t" if app && m.shift => self.new_terminal_here(cx),
             "g" if app && m.shift => self.toggle_right_panel(window, cx),
             "e" if app && m.shift => self.toggle_files_tab(window, cx),
+            "j" if app && m.shift => match self.focused {
+                Some(id) if self.chat_toggle_state(id, cx).is_some() => self.toggle_pane_mode(id, window, cx),
+                _ => return,
+            },
             "," if app && !m.shift => settings_dialog::open(cx.entity(), window, cx),
             "tab" if cycle => self.cycle(if m.shift { -1 } else { 1 }, window, cx),
             _ => return,
@@ -1802,6 +1863,21 @@ impl AppView {
         }
         let ids: Vec<TermId> = infos.iter().map(|t| t.id).collect();
         self.views.retain(|id, _| ids.contains(id));
+        self.pane_modes.retain(|id, _| ids.contains(id));
+        self.chat_panes.retain(|id, _| ids.contains(id));
+        for entry in &snap.terminals {
+            let id = entry.info.id;
+            if let Some(chat) = self.chat_panes.get(&id) {
+                let agent = entry.info.agent.clone();
+                let active = self.pane_mode_of(entry, cx) == PaneMode::Chat;
+                chat.update(cx, |chat, cx| {
+                    chat.set_agent(agent, cx);
+                    chat.set_active(active, cx);
+                });
+            } else if self.pane_mode_of(entry, cx) == PaneMode::Chat {
+                self.ensure_chat_pane(id, window, cx);
+            }
+        }
         self.ws.prune(&ids);
         self.window_active = window.is_window_active();
 
@@ -2246,7 +2322,10 @@ impl AppView {
                     .and_then(|command| quick_commands::banner(id, command, self.orch_now_ms, lang, cx))
                     .or_else(|| orch_watch::worker_for_terminal(&self.orch, &entry.info)
                         .and_then(|worker| crate::orch_banner::render(worker, self.orch_now_ms, lang, cx)));
-                let standalone = self.standalone_quick_tab(id);
+                let chat = (self.pane_mode_of(entry, cx) == PaneMode::Chat)
+                    .then(|| self.chat_panes.get(&id).cloned()).flatten();
+                // A chat pane has no terminal grid to split against.
+                let standalone = self.standalone_quick_tab(id) || chat.is_some();
                 let tint = self.dragged_terminal.filter(|&source| !standalone && source != id && cx.has_active_drag())
                     .map(|_| cx.theme().primary.opacity(0.25));
                 let feedback = tint.map(|tint| gpui_kit::canvas(
@@ -2283,15 +2362,21 @@ impl AppView {
                         }
                     }))
                 };
+                let chat_shown = chat.is_some();
                 let body = body
                     .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                        if this.views.get(&id).is_some_and(|view| {
+                        // The chat pane takes dropped files itself, as attachments.
+                        if !chat_shown && this.views.get(&id).is_some_and(|view| {
                             view.update(cx, |view, cx| view.paste_dropped_paths(paths.paths(), cx))
                         }) {
                             this.activate_terminal(id, window, cx);
                         }
                     }))
-                    .child(view.clone()).children(feedback);
+                    .child(match chat {
+                        Some(chat) => chat.into_any_element(),
+                        None => view.clone().into_any_element(),
+                    })
+                    .children(feedback);
                 // The lifetime banner sits above the body (not over it): the terminal gets the rest.
                 v_flex().size_full().min_w_0().min_h_0().overflow_hidden()
                     .children(header).children(banner).child(body).into_any_element()
