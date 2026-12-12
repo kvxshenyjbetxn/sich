@@ -181,6 +181,8 @@ pub(crate) enum NoticeKind {
     Compacted,
     Error,
     HistoryTruncated,
+    /// Output of a command that is markdown (the `/context` usage table).
+    CommandMarkdown,
 }
 
 /// A message that is in the conversation but was not typed by the user.
@@ -188,13 +190,25 @@ pub(crate) enum NoticeKind {
 pub(crate) struct SystemMsg {
     pub key: String,
     pub kind: SystemKind,
-    /// One line.
-    pub title: String,
+    /// Structured; the localized one-line title is built at render time.
+    pub title: SystemTitle,
     /// Readable text without markup tags; may be empty.
     pub body: String,
     /// Task status (`completed`, `failed`, `killed`, ...) of a task notification.
     pub status: Option<String>,
     pub ts_ms: Option<u64>,
+}
+
+/// What a system row is about; the UI turns it into a localized one-line title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SystemTitle {
+    /// A finished background task: its summary and status, when the record had them.
+    Task { summary: Option<String>, status: Option<String> },
+    /// A message from another agent session; `None` when it did not say who.
+    Agent { name: Option<String> },
+    /// `Unknown command: /x` (the name includes the slash).
+    UnknownCommand(String),
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

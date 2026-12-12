@@ -810,6 +810,17 @@ pub enum Tr {
     ChatAskTooltip,
     ChatQueued,
     ChatSending,
+    ChatTaskDone,
+    ChatAgentMessageFrom,
+    ChatAgentFallback,
+    ChatSystemMessage,
+    ChatUnknownCommand,
+    ChatSlashSkill,
+    ChatSlashCommand,
+    ChatSlashTerminalBadge,
+    ChatSlashOpenedInTerminal,
+    ChatSlashPickModel,
+    ChatSlashPickEffort,
 }
 
 impl Tr {
@@ -1574,6 +1585,17 @@ impl Tr {
         Tr::ChatAskTooltip,
         Tr::ChatQueued,
         Tr::ChatSending,
+        Tr::ChatTaskDone,
+        Tr::ChatAgentMessageFrom,
+        Tr::ChatAgentFallback,
+        Tr::ChatSystemMessage,
+        Tr::ChatUnknownCommand,
+        Tr::ChatSlashSkill,
+        Tr::ChatSlashCommand,
+        Tr::ChatSlashTerminalBadge,
+        Tr::ChatSlashOpenedInTerminal,
+        Tr::ChatSlashPickModel,
+        Tr::ChatSlashPickEffort,
     ];
 }
 
@@ -5283,6 +5305,61 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Uk => "Надсилається…",
             Ru => "Отправляется…",
             En => "Sending…",
+        },
+        Tr::ChatTaskDone => match lang {
+            Uk => "Фонова задача завершилась",
+            Ru => "Фоновая задача завершилась",
+            En => "Background task finished",
+        },
+        Tr::ChatAgentMessageFrom => match lang {
+            Uk => "Повідомлення від",
+            Ru => "Сообщение от",
+            En => "Message from",
+        },
+        Tr::ChatAgentFallback => match lang {
+            Uk => "агента",
+            Ru => "агента",
+            En => "an agent",
+        },
+        Tr::ChatSystemMessage => match lang {
+            Uk => "Системне повідомлення",
+            Ru => "Системное сообщение",
+            En => "System message",
+        },
+        Tr::ChatUnknownCommand => match lang {
+            Uk => "Невідома команда: {cmd}",
+            Ru => "Неизвестная команда: {cmd}",
+            En => "Unknown command: {cmd}",
+        },
+        Tr::ChatSlashSkill => match lang {
+            Uk => "навичка",
+            Ru => "навык",
+            En => "skill",
+        },
+        Tr::ChatSlashCommand => match lang {
+            Uk => "команда",
+            Ru => "команда",
+            En => "command",
+        },
+        Tr::ChatSlashTerminalBadge => match lang {
+            Uk => "↗ термінал",
+            Ru => "↗ терминал",
+            En => "↗ terminal",
+        },
+        Tr::ChatSlashOpenedInTerminal => match lang {
+            Uk => "Відкрито в терміналі: {cmd} — закрий Esc і повернись {key}",
+            Ru => "Открыто в терминале: {cmd} — закрой Esc и вернись {key}",
+            En => "Opened in the terminal: {cmd} — close with Esc and come back with {key}",
+        },
+        Tr::ChatSlashPickModel => match lang {
+            Uk => "Обери модель у списку зверху",
+            Ru => "Выбери модель в списке сверху",
+            En => "Pick the model in the list above",
+        },
+        Tr::ChatSlashPickEffort => match lang {
+            Uk => "Обери рівень міркування у списку зверху",
+            Ru => "Выбери уровень рассуждений в списке сверху",
+            En => "Pick the effort level in the list above",
         },
         Tr::ChatTodoEmpty => match lang {
             Uk => "Список порожній",

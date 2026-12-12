@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use gpui_kit::assets::IconName as Ic;
 use sich_proto::AgentState;
 
-use crate::chat::{ChatItem, TodoStatus, ToolCall, ToolDetail};
+use crate::chat::{ChatItem, SystemTitle, TodoStatus, ToolCall, ToolDetail};
+use crate::i18n::{Language, Tr, tr};
 
 /// Result text shows this many lines until the user asks for all of it.
 pub const RESULT_LINES: usize = 20;
@@ -458,17 +459,68 @@ pub fn system_icon(kind: crate::chat::SystemKind, status: Option<&str>) -> Ic {
     }
 }
 
+/// Header line of a markdown command output: its first non-empty line without `#` marks.
+pub fn markdown_title(text: &str) -> String {
+    text.lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The localized one-line title of a system row.
+pub fn system_title(lang: Language, title: &SystemTitle) -> String {
+    match title {
+        SystemTitle::Task { summary, status } => {
+            let head = summary.as_deref().unwrap_or_else(|| tr(lang, Tr::ChatTaskDone));
+            match status {
+                Some(status) => format!("{head} ({status})"),
+                None => head.to_owned(),
+            }
+        }
+        SystemTitle::Agent { name } => {
+            format!("{} {}", tr(lang, Tr::ChatAgentMessageFrom), name.as_deref().unwrap_or_else(|| tr(lang, Tr::ChatAgentFallback)))
+        }
+        SystemTitle::UnknownCommand(cmd) => tr(lang, Tr::ChatUnknownCommand).replace("{cmd}", cmd),
+        SystemTitle::Other => tr(lang, Tr::ChatSystemMessage).to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod system_tests {
     use super::*;
     use crate::chat::{SystemKind, SystemMsg};
 
     #[test]
+    fn markdown_title_is_the_first_heading() {
+        assert_eq!(markdown_title("## Context Usage\n\n| a |"), "Context Usage");
+        assert_eq!(markdown_title("\n\n plain \nmore"), "plain");
+        assert_eq!(markdown_title(""), "");
+        assert_eq!(markdown_title("###"), "");
+    }
+
+    #[test]
+    fn system_titles_are_localized() {
+        let task = |s: Option<&str>, st: Option<&str>| SystemTitle::Task { summary: s.map(Into::into), status: st.map(Into::into) };
+        assert_eq!(system_title(Language::En, &task(Some("Build"), Some("completed"))), "Build (completed)");
+        assert_eq!(system_title(Language::En, &task(Some("Build"), None)), "Build");
+        assert_eq!(system_title(Language::En, &task(None, Some("failed"))), "Background task finished (failed)");
+        assert_eq!(system_title(Language::Uk, &task(None, None)), "Фонова задача завершилась");
+        let agent = |n: Option<&str>| SystemTitle::Agent { name: n.map(Into::into) };
+        assert_eq!(system_title(Language::En, &agent(Some("reviewer"))), "Message from reviewer");
+        assert_eq!(system_title(Language::Uk, &agent(Some("reviewer"))), "Повідомлення від reviewer");
+        assert_eq!(system_title(Language::Uk, &agent(None)), "Повідомлення від агента");
+        assert_eq!(system_title(Language::Uk, &SystemTitle::UnknownCommand("/x".into())), "Невідома команда: /x");
+        assert_eq!(system_title(Language::Ru, &SystemTitle::UnknownCommand("/x".into())), "Неизвестная команда: /x");
+        assert_eq!(system_title(Language::En, &SystemTitle::Other), "System message");
+    }
+
+    #[test]
     fn system_rows_never_start_a_turn_and_do_not_reset_it() {
         let sys = ChatItem::System(SystemMsg {
             key: "s".into(),
             kind: SystemKind::Other,
-            title: "t".into(),
+            title: SystemTitle::Other,
             body: String::new(),
             status: None,
             ts_ms: None,

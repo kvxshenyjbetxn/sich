@@ -542,6 +542,10 @@ fn queued(uuid: &str, prompt: Value, mode: Option<&str>, origin: Option<Value>) 
     json!({"type": "attachment", "uuid": uuid, "sessionId": "s1", "timestamp": "2026-01-01T00:00:02.000Z", "attachment": att})
 }
 
+fn task_title(summary: Option<&str>, status: Option<&str>) -> SystemTitle {
+    SystemTitle::Task { summary: summary.map(Into::into), status: status.map(Into::into) }
+}
+
 fn only_system(t: &Transcript) -> &SystemMsg {
     match &t.items[..] {
         [ChatItem::System(m)] => m,
@@ -557,7 +561,7 @@ fn task_notification_record_becomes_system_row() {
     let t = build(&[rec]);
     let m = only_system(&t);
     assert_eq!(m.kind, SystemKind::TaskNotification);
-    assert_eq!(m.title, "Build finished (completed)");
+    assert_eq!(m.title, task_title(Some("Build finished"), Some("completed")));
     assert_eq!(m.body, "All 12 tests passed");
     assert_eq!(m.status.as_deref(), Some("completed"));
     assert!(m.ts_ms.is_some());
@@ -572,7 +576,7 @@ fn task_notification_without_summary_or_result() {
     );
     let t = build(&[rec]);
     let m = only_system(&t);
-    assert_eq!(m.title, "Фонова задача завершилась (failed)");
+    assert_eq!(m.title, task_title(None, Some("failed")));
     assert_eq!(m.body, "boom");
     assert_eq!(status_ok(m.status.as_deref().unwrap()), Some(false));
 }
@@ -587,7 +591,7 @@ fn peer_record_is_shown_despite_is_meta() {
     let t = build(&[rec]);
     let m = only_system(&t);
     assert_eq!(m.kind, SystemKind::AgentMessage);
-    assert_eq!(m.title, "Повідомлення від reviewer");
+    assert_eq!(m.title, SystemTitle::Agent { name: Some("reviewer".into()) });
     assert_eq!(m.body, "please look at X");
 
     // No name: falls back to `from`, and the content when there is no body.
@@ -598,7 +602,14 @@ fn peer_record_is_shown_despite_is_meta() {
     );
     let t = build(&[rec]);
     let m = only_system(&t);
-    assert_eq!((m.title.as_str(), m.body.as_str()), ("Повідомлення від sess-9", "raw text"));
+    assert_eq!((&m.title, m.body.as_str()), (&SystemTitle::Agent { name: Some("sess-9".into()) }, "raw text"));
+    // Neither name nor sender: the UI falls back to a generic label.
+    let rec = with(
+        with(user("p3", json!("<msg>x</msg>")), "isMeta", json!(true)),
+        "origin",
+        json!({"kind": "peer"}),
+    );
+    assert_eq!(only_system(&build(&[rec])).title, SystemTitle::Agent { name: None });
 }
 
 #[test]
@@ -656,7 +667,7 @@ fn queued_prompt_as_content_blocks() {
 fn task_notification_queued_command_is_a_system_row() {
     let by_origin = queued("q1", json!(TASK_XML), Some("task-notification"), Some(json!({"kind": "task-notification", "producer": "bg"})));
     let t = build(&[by_origin]);
-    assert_eq!(only_system(&t).title, "Build finished (completed)");
+    assert_eq!(only_system(&t).title, task_title(Some("Build finished"), Some("completed")));
     let by_mode = queued("q2", json!([{"type": "text", "text": TASK_XML}]), Some("task-notification"), None);
     let t = build(&[by_mode]);
     assert_eq!(only_system(&t).kind, SystemKind::TaskNotification);
@@ -683,4 +694,103 @@ fn strip_tags_keeps_inner_text() {
     assert_eq!(strip_tags("  plain  "), "plain");
     assert_eq!(strip_tags(""), "");
     assert_eq!(strip_tags("<>"), "<>");
+}
+
+#[test]
+fn ansi_sequences_are_stripped() {
+    assert_eq!(strip_ansi("\u{1b}[1mbold\u{1b}[0m plain"), "bold plain");
+    assert_eq!(strip_ansi("\u{1b}[38;2;1;2;3m\u{25a0}\u{1b}[39m x"), "\u{25a0} x");
+    assert_eq!(strip_ansi("a\u{1b}]0;title\u{7}b\u{1b}]8;;http://x\u{1b}\\c"), "abc");
+    assert_eq!(strip_ansi("no escapes"), "no escapes");
+    // A dangling escape at the end is dropped, never a panic.
+    assert_eq!(strip_ansi("end\u{1b}"), "end");
+    assert_eq!(strip_ansi("end\u{1b}[31"), "end");
+}
+
+fn command_records(name: &str, out: &str) -> Vec<Value> {
+    vec![
+        user("c1", json!(format!("<command-name>{name}</command-name>\n<command-message>x</command-message>\n<command-args></command-args>"))),
+        user("c2", json!(format!("<local-command-stdout>{out}</local-command-stdout>"))),
+    ]
+}
+
+#[test]
+fn command_output_has_ansi_removed() {
+    let t = build(&command_records("/context", "\u{1b}[1mContext\u{1b}[0m grid"));
+    assert!(matches!(&t.items[..], [_, ChatItem::Notice(n)] if n.kind == NoticeKind::CommandOutput && n.text == "Context grid"));
+}
+
+const CONTEXT_MD: &str = "<local-command-stdout>## Context Usage\n\n| Category | Tokens |\n|---|---|\n| Messages | 10 |</local-command-stdout>";
+
+#[test]
+fn context_markdown_replaces_the_grid() {
+    let mut recs = command_records("/context", "\u{1b}[31m grid \u{1b}[0m");
+    recs.push(with(user("c3", json!(CONTEXT_MD)), "isMeta", json!(true)));
+    let t = build(&recs);
+    match &t.items[..] {
+        [ChatItem::Notice(cmd), ChatItem::Notice(out)] => {
+            assert_eq!(cmd.kind, NoticeKind::SlashCommand);
+            assert_eq!(out.kind, NoticeKind::CommandMarkdown);
+            assert!(out.text.starts_with("## Context Usage"), "{:?}", out.text);
+            assert!(out.text.contains("| Messages | 10 |"));
+            assert!(!out.text.contains("local-command"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn context_markdown_without_grid_adds_a_row() {
+    let cmd = user("c1", json!("<command-name>/context</command-name>"));
+    let meta = with(user("c3", json!("## Context Usage\n\nrows")), "isMeta", json!(true));
+    let t = build(&[cmd, meta]);
+    assert!(matches!(&t.items[..], [_, ChatItem::Notice(n)] if n.kind == NoticeKind::CommandMarkdown && n.text.ends_with("rows")));
+}
+
+#[test]
+fn context_markdown_only_pairs_with_a_context_command() {
+    // After another command, or on its own, the meta record stays hidden.
+    let mut recs = command_records("/model", "Set model");
+    recs.push(with(user("c3", json!(CONTEXT_MD)), "isMeta", json!(true)));
+    let t = build(&recs);
+    assert!(matches!(&t.items[..], [_, ChatItem::Notice(n)] if n.kind == NoticeKind::CommandOutput));
+    let t = build(&[with(user("m", json!(CONTEXT_MD)), "isMeta", json!(true))]);
+    assert!(t.items.is_empty());
+    // Other meta text is still hidden after /context.
+    let mut recs = command_records("/context", "grid");
+    recs.push(with(user("c3", json!("hidden chatter")), "isMeta", json!(true)));
+    let t = build(&recs);
+    assert!(matches!(&t.items[..], [_, ChatItem::Notice(n)] if n.kind == NoticeKind::CommandOutput && n.text == "grid"));
+}
+
+fn system_rec(content: &str) -> Value {
+    json!({"type": "system", "uuid": "sy1", "sessionId": "s1", "content": content, "level": "info"})
+}
+
+#[test]
+fn unknown_command_becomes_a_system_row() {
+    let t = build(&[system_rec("Unknown command: /foo")]);
+    let m = only_system(&t);
+    assert_eq!(m.title, SystemTitle::UnknownCommand("/foo".into()));
+    assert_eq!(m.kind, SystemKind::Other);
+    // Also when flagged meta, and with trailing text.
+    let t = build(&[with(system_rec("Unknown command: /bar baz"), "isMeta", json!(true))]);
+    assert_eq!(only_system(&t).title, SystemTitle::UnknownCommand("/bar".into()));
+}
+
+#[test]
+fn other_system_records_stay_hidden_and_errors_stay_errors() {
+    assert!(build(&[system_rec("Unknown command:")]).items.is_empty());
+    assert!(build(&[system_rec("something else")]).items.is_empty());
+    let mut err = system_rec("boom");
+    err["level"] = json!("error");
+    let t = build(&[err]);
+    assert!(matches!(&t.items[..], [ChatItem::Notice(n)] if n.kind == NoticeKind::Error));
+}
+
+#[test]
+fn compact_summary_record_is_the_compacted_notice() {
+    let rec = with(user("k1", json!("This session is being continued...")), "isCompactSummary", json!(true));
+    let t = build(&[rec]);
+    assert!(matches!(&t.items[..], [ChatItem::Notice(n)] if n.kind == NoticeKind::Compacted));
 }

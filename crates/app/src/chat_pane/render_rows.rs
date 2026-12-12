@@ -22,7 +22,7 @@ use crate::spin::Spin;
 use crate::theme::Palette;
 
 use super::rows::{
-    DIFF_LINES, ToolStatus, clip_result, is_open, result_clip, system_icon, todo_style, tool_icon, tool_status,
+    DIFF_LINES, ToolStatus, clip_result, is_open, result_clip, markdown_title, system_icon, system_title, todo_style, tool_icon, tool_status,
     user_markdown,
 };
 use super::images::thumbnail;
@@ -537,7 +537,7 @@ fn system_row(m: &SystemMsg, ix: usize, env: &RowEnv) -> AnyElement {
             })
         })
         .child(Icon::new(system_icon(m.kind, m.status.as_deref())).size(px(13.)).flex_shrink_0())
-        .child(div().flex_1().min_w_0().truncate().child(m.title.clone()))
+        .child(div().flex_1().min_w_0().truncate().child(system_title(env.lang, &m.title)))
         .when(has_body, |row| {
             row.child(Icon::new(if open { Ic::ChevronDown } else { Ic::ChevronRight }).size(px(12.)))
         });
@@ -598,6 +598,46 @@ fn notice_row(n: &Notice, ix: usize, env: &RowEnv) -> AnyElement {
                     .child(sel("chat-notice-sel", &n.key, n.text.clone())),
             )
             .into_any_element(),
+        NoticeKind::CommandMarkdown => {
+            let open = is_open(env.expand_all, env.expanded.contains(&n.key));
+            let (key, owner) = (n.key.clone(), env.owner.clone());
+            let head = markdown_title(&n.text);
+            v_flex()
+                .w_full()
+                .gap(px(4.))
+                .child(
+                    h_flex()
+                        .id(("chat-cmd-md", ix))
+                        .gap_1()
+                        .items_center()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(muted)
+                        .child(Icon::new(if open { Ic::ChevronDown } else { Ic::ChevronRight }).size(px(12.)))
+                        .child(div().min_w_0().truncate().child(head))
+                        .on_click(move |_, _, cx| {
+                            let _ = owner.update(cx, |pane, cx| pane.toggle_expanded(&key, ix, cx));
+                        }),
+                )
+                .when(open, |col| {
+                    col.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .bg(rgb(env.palette.bg))
+                            .text_size(px(12.))
+                            .text_color(env.theme.foreground)
+                            .child(
+                                TextView::markdown(md_id("chat-md", &n.key), SharedString::from(n.text.clone()))
+                                    .selectable(true),
+                            ),
+                    )
+                })
+                .into_any_element()
+        }
         NoticeKind::CommandOutput => {
             let open = is_open(env.expand_all, env.expanded.contains(&n.key));
             let (key, owner) = (n.key.clone(), env.owner.clone());

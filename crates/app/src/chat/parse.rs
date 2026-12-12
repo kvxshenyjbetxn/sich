@@ -98,8 +98,11 @@ impl Builder {
         if !matches!(kind, "user" | "assistant" | "system" | "attachment") {
             return;
         }
-        // Meta records are harness chatter, except messages from other agents.
-        if v.get("isMeta").and_then(Value::as_bool) == Some(true) && origin_kind(v.get("origin")) != Some("peer") {
+        // Meta records are harness chatter, except messages from other agents. Two are still
+        // looked at: the `/context` usage table (user) and `Unknown command` (system).
+        let hidden_meta =
+            v.get("isMeta").and_then(Value::as_bool) == Some(true) && origin_kind(v.get("origin")) != Some("peer");
+        if hidden_meta && !matches!(kind, "user" | "system") {
             return;
         }
         if self.transcript.session_id.is_none()
@@ -121,13 +124,25 @@ impl Builder {
         });
         let ts = v.get("timestamp").and_then(Value::as_str).and_then(parse_ms);
         match kind {
+            "user" if hidden_meta => self.context_usage(v),
             "user" => self.user(v, &base, ts),
             "assistant" => self.assistant(v, &base, ts),
             "attachment" => self.attachment(v, &base, ts),
             _ => {
                 let is_error = v.get("level").and_then(Value::as_str) == Some("error");
                 let text = v.get("content").and_then(Value::as_str).map(str::trim).unwrap_or("");
-                if is_error && !text.is_empty() {
+                if let Some(name) = unknown_command(text) {
+                    let key = self.unique_key(&base);
+                    let title = SystemTitle::UnknownCommand(name);
+                    self.push(ChatItem::System(SystemMsg {
+                        key,
+                        kind: SystemKind::Other,
+                        title,
+                        body: String::new(),
+                        status: None,
+                        ts_ms: ts,
+                    }));
+                } else if is_error && !text.is_empty() && !hidden_meta {
                     self.notice(&base, NoticeKind::Error, text.to_owned());
                 }
             }
@@ -155,6 +170,31 @@ impl Builder {
         self.user_text(&texts, images, base, ts);
     }
 
+    /// The meta record that follows `/context` carries the usage as a markdown table: it takes
+    /// the place of the ANSI grid the command printed.
+    fn context_usage(&mut self, v: &Value) {
+        let Some(content) = v.get("message").and_then(|m| m.get("content")) else { return };
+        let (texts, _, _) = collect_content(content);
+        let Some(markdown) = context_markdown(&texts.join("\n")) else { return };
+        let items = &mut self.transcript.items;
+        let is_context = |item: Option<&ChatItem>| {
+            matches!(item, Some(ChatItem::Notice(n)) if n.kind == NoticeKind::SlashCommand
+                && n.text.split_whitespace().next() == Some("/context"))
+        };
+        let n = items.len();
+        if n >= 2
+            && is_context(items.get(n - 2))
+            && let Some(ChatItem::Notice(out)) = items.last_mut()
+            && out.kind == NoticeKind::CommandOutput
+        {
+            out.kind = NoticeKind::CommandMarkdown;
+            out.text = markdown;
+            self.rev += 1;
+        } else if n >= 1 && is_context(items.last()) {
+            self.notice("context-usage", NoticeKind::CommandMarkdown, markdown);
+        }
+    }
+
     /// A queued prompt the agent absorbed mid-turn: the user's own, or a task notice.
     fn attachment(&mut self, v: &Value, base: &str, ts: Option<u64>) {
         let Some(att) = v.get("attachment") else { return };
@@ -179,9 +219,6 @@ impl Builder {
 
     fn system(&mut self, kind: &str, origin: Option<&Value>, raw: &str, base: &str, ts: Option<u64>) {
         let (kind, title, body, status) = system_content(kind, origin, raw);
-        if title.is_empty() && body.is_empty() {
-            return;
-        }
         let key = self.unique_key(base);
         self.push(ChatItem::System(SystemMsg { key, kind, title, body, status, ts_ms: ts }));
     }
@@ -342,24 +379,17 @@ fn collect_content(content: &Value) -> (Vec<&str>, Vec<ChatImage>, Vec<&Value>) 
     (texts, images, results)
 }
 
-const TASK_TITLE_FALLBACK: &str = "Фонова задача завершилась";
-const PEER_TITLE: &str = "Повідомлення від";
-const OTHER_TITLE: &str = "Системне повідомлення";
-
 /// Kind, title, body and task status of an injected (non-human) message.
-fn system_content(kind: &str, origin: Option<&Value>, raw: &str) -> (SystemKind, String, String, Option<String>) {
+fn system_content(kind: &str, origin: Option<&Value>, raw: &str) -> (SystemKind, SystemTitle, String, Option<String>) {
     let tag = |t: &str| {
         let mut copy = raw.to_owned();
         take_tag(&mut copy, t).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
     };
     match kind {
         "task-notification" => {
-            let summary = tag("summary");
+            let summary = tag("summary").map(|s| one_line(&s, SUMMARY_MAX));
             let status = tag("status");
-            let mut title = one_line(summary.as_deref().unwrap_or(TASK_TITLE_FALLBACK), SUMMARY_MAX);
-            if let Some(status) = &status {
-                title = format!("{title} ({})", one_line(status, 40));
-            }
+            let title = SystemTitle::Task { summary, status: status.as_deref().map(|s| one_line(s, 40)) };
             let body = tag("result").unwrap_or_else(|| {
                 let mut rest = raw.to_owned();
                 for t in ["summary", "status", "task-id"] {
@@ -373,12 +403,70 @@ fn system_content(kind: &str, origin: Option<&Value>, raw: &str) -> (SystemKind,
             let field = |k: &str| {
                 origin.and_then(|o| o.get(k)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
             };
-            let who = field("name").or_else(|| field("from")).unwrap_or("агента");
+            let name = field("name").or_else(|| field("from")).map(|s| one_line(s, SUMMARY_MAX));
             let body = field("body").map(str::to_owned).unwrap_or_else(|| strip_tags(raw));
-            (SystemKind::AgentMessage, one_line(&format!("{PEER_TITLE} {who}"), SUMMARY_MAX), body, None)
+            (SystemKind::AgentMessage, SystemTitle::Agent { name }, body, None)
         }
-        _ => (SystemKind::Other, OTHER_TITLE.to_owned(), raw.trim().to_owned(), None),
+        _ => (SystemKind::Other, SystemTitle::Other, raw.trim().to_owned(), None),
     }
+}
+
+/// The command name (with its slash) of a `Unknown command: /x` system record.
+fn unknown_command(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("Unknown command:")?;
+    let name = rest.split_whitespace().next()?;
+    Some(name.to_owned())
+}
+
+/// The `## Context Usage` markdown inside the text of a meta record, without tags and colors.
+pub(crate) fn context_markdown(text: &str) -> Option<String> {
+    let mut rest = text.to_owned();
+    let inner = take_tag(&mut rest, "local-command-stdout").unwrap_or_else(|| text.to_owned());
+    let clean = strip_ansi(&inner);
+    let start = clean.find("## Context Usage")?;
+    Some(clean[start..].trim().to_owned())
+}
+
+/// Removes ANSI escape sequences (CSI, OSC and two-character escapes) from terminal output.
+pub(crate) fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            // CSI: parameters and intermediates, then a final byte 0x40..=0x7E.
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            // OSC: up to BEL or ST (`ESC \`).
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' {
+                        if chars.peek() == Some(&'\\') {
+                            chars.next();
+                        }
+                        break;
+                    }
+                }
+            }
+            // `ESC x`: a single follow-up character (charset selection takes one more).
+            Some('(' | ')') => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Removes `<tag>` / `</tag>` markers (plain names only), keeps the text between them.
@@ -537,6 +625,7 @@ fn clean_user_text(raw: &str) -> Cleaned {
     let mut outputs = Vec::new();
     for tag in ["local-command-stdout", "local-command-stderr"] {
         while let Some(out) = take_tag(&mut text, tag) {
+            let out = strip_ansi(&out);
             let out = out.trim();
             if !out.is_empty() {
                 outputs.push(out.to_owned());

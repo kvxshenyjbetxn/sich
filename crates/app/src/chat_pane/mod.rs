@@ -10,18 +10,21 @@ mod logic;
 mod pending;
 mod render_rows;
 mod rows;
+mod slash;
 mod viewer;
 
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp, Position, Textarea, TextareaState,
+};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -32,7 +35,7 @@ use gpui_kit::{
     Task, img, list,
    
     ParentElement as _, Render, Styled as _, Subscription, Transformation, WeakEntity, Window, div, percentage,
-    FocusHandle, px, rgb, rgba,
+    FocusHandle, FontWeight, ScrollHandle, px, rgb, rgba,
 };
 use sich_proto::{AgentKind, AgentStatus, TermId};
 
@@ -48,6 +51,7 @@ use crate::view::TerminalView;
 
 use ask::AskPill;
 use pending::PendingMsg;
+use slash::{EnterAction, Picker, SlashCommand, SlashPlan};
 use feed::{Feed, FeedInput, Snapshot, Update};
 use images::file_dims;
 use render_rows::{RowEnv, render_row};
@@ -72,6 +76,13 @@ const TOOLBAR_H: f32 = 30.;
 const SPIN_PERIOD: Duration = Duration::from_millis(1000);
 /// How often the transcript file is polled while the chat is shown.
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// The "opened in the terminal" line above the composer goes away by itself after this long.
+const HINT_TTL: Duration = Duration::from_secs(120);
+/// The slash command folders are looked at again at most this often while typing a command.
+const SLASH_RESCAN: Duration = Duration::from_secs(3);
+/// Height cap of the slash suggestion list.
+const SLASH_POPUP_H: f32 = 280.;
 
 /// How long the card stays disabled after its answer was typed (the transcript catches up).
 const ANSWER_SETTLE: Duration = Duration::from_secs(3);
@@ -153,6 +164,18 @@ pub struct ChatPane {
     /// Messages sent from the chat that the transcript does not show yet.
     pending: Vec<PendingMsg>,
     next_pending_id: u64,
+    /// Built-in slash commands plus the skills and custom commands found on disk.
+    catalog: Vec<SlashCommand>,
+    discovery: Arc<Mutex<slash::DiscoveryCache>>,
+    slash_scan: Option<Task<()>>,
+    slash_scanned_at: Option<Instant>,
+    /// Highlighted suggestion.
+    slash_sel: usize,
+    /// The composer text for which Esc closed the suggestions (they return once it changes).
+    slash_dismissed: Option<String>,
+    slash_scroll: ScrollHandle,
+    /// A one-line note above the composer (a command opened in the terminal, a picker to use).
+    note: Option<(String, Instant)>,
 }
 
 impl ChatPane {
@@ -173,7 +196,10 @@ impl ChatPane {
                 .placeholder(tr(lang, Tr::ChatPlaceholder))
         });
         let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                this.on_composer_change(cx);
+                cx.notify();
+            }
             InputEvent::PressEnter { shift, .. } => {
                 if composer_action(true, *shift) == Some(ComposerAction::Send) {
                     this.send(window, cx);
@@ -221,6 +247,14 @@ impl ChatPane {
             body_bounds: Rc::new(Cell::new(Bounds::default())),
             pending: Vec::new(),
             next_pending_id: 0,
+            catalog: slash::builtin_catalog(),
+            discovery: Arc::new(Mutex::new(slash::DiscoveryCache::default())),
+            slash_scan: None,
+            slash_scanned_at: None,
+            slash_sel: 0,
+            slash_dismissed: None,
+            slash_scroll: ScrollHandle::new(),
+            note: None,
         };
         pane.set_active(true, cx);
         pane
@@ -378,10 +412,16 @@ impl ChatPane {
         if !should_send(&text, !self.attachments.is_empty()) {
             return;
         }
+        let plan = if self.attachments.is_empty() { slash::slash_plan(&text, &self.catalog) } else { SlashPlan::Send };
+        if let SlashPlan::OpenPicker(picker) = plan {
+            self.point_to_picker(picker, window, cx);
+            return;
+        }
         let message = compose_message(&self.attachments, &text);
         if !self.submit(&message, cx) {
             return;
         }
+        self.note = None;
         if pending::should_track(&text, !self.attachments.is_empty()) {
             self.next_pending_id += 1;
             self.pending.push(PendingMsg {
@@ -393,6 +433,131 @@ impl ChatPane {
         }
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.attachments.clear();
+        if let SlashPlan::SendThenTerminal { command } = plan {
+            let lang = settings::language(cx);
+            let key = crate::shortcuts::label(crate::shortcuts::IS_MAC, true, "J");
+            let text = tr(lang, Tr::ChatSlashOpenedInTerminal).replace("{cmd}", &command).replace("{key}", &key);
+            self.note = Some((text, Instant::now()));
+            self.switch_to_terminal(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `/model` and `/effort` without arguments are not typed into Claude's dialog: the toolbar
+    /// picker does the same job, so the composer is cleared and a note points to it.
+    fn point_to_picker(&mut self, picker: Picker, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = settings::language(cx);
+        let key = if !pickers_enabled(self.agent.as_ref().map(|a| a.state)) {
+            Tr::ChatPickersBusy
+        } else {
+            match picker {
+                Picker::Model => Tr::ChatSlashPickModel,
+                Picker::Effort => Tr::ChatSlashPickEffort,
+            }
+        };
+        self.note = Some((tr(lang, key).to_string(), Instant::now()));
+        self.input.update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    // ---- slash command suggestions ----
+
+    /// The suggestions for the current composer text (empty when Esc closed them).
+    fn slash_items(&self, cx: &App) -> Vec<SlashCommand> {
+        let text = self.input.read(cx).value().to_string();
+        if self.slash_dismissed.as_deref() == Some(text.as_str()) {
+            return Vec::new();
+        }
+        slash::suggestions(&self.catalog, &text).into_iter().cloned().collect()
+    }
+
+    fn on_composer_change(&mut self, cx: &mut Context<Self>) {
+        self.slash_sel = 0;
+        self.slash_scroll.scroll_to_item(0);
+        let starts_with_slash = self.input.read(cx).value().starts_with('/');
+        if starts_with_slash {
+            self.ensure_slash_scan(cx);
+        }
+    }
+
+    /// Looks for skills and custom commands on a background thread (at most every few seconds).
+    fn ensure_slash_scan(&mut self, cx: &mut Context<Self>) {
+        if self.slash_scan.is_some() || self.slash_scanned_at.is_some_and(|at| at.elapsed() < SLASH_RESCAN) {
+            return;
+        }
+        self.slash_scanned_at = Some(Instant::now());
+        let root = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).ctx_ui.view(self.term).and_then(|view| view.root.clone()));
+        let cwd = root.or_else(|| self.snapshot.as_ref().and_then(|s| s.transcript.cwd.clone()));
+        let (claude_dir, cache) = (crate::chat::claude_dir(), self.discovery.clone());
+        self.slash_scan = Some(cx.spawn(async move |this, cx| {
+            let found = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut cache = cache.lock().ok()?;
+                    cache.refresh(claude_dir.as_deref(), cwd.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |pane, cx| {
+                if let Some(found) = found {
+                    pane.catalog = slash::merge_catalog(found);
+                }
+                pane.slash_scan = None;
+                cx.notify();
+            });
+        }));
+    }
+
+    fn slash_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        let len = self.slash_items(cx).len();
+        self.slash_sel = slash::step_selection(self.slash_sel, len, down);
+        self.slash_scroll.scroll_to_item(self.slash_sel);
+        cx.notify();
+    }
+
+    /// Replaces the composer text and puts the cursor at its end.
+    fn set_composer_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let end = text.encode_utf16().count() as u32;
+        self.input.update(cx, |input, cx| {
+            input.set_value(text.to_owned(), window, cx);
+            input.set_cursor_position(Position::new(0, end), window, cx);
+        });
+        self.on_composer_change(cx);
+        cx.notify();
+    }
+
+    fn slash_apply(&mut self, action: EnterAction, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            EnterAction::Send => self.send(window, cx),
+            EnterAction::Complete(text) => self.set_composer_text(&text, window, cx),
+            EnterAction::CompleteAndSend(text) => {
+                self.set_composer_text(&text, window, cx);
+                self.send(window, cx);
+            }
+        }
+    }
+
+    /// Enter while the suggestions are open.
+    fn slash_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.slash_items(cx);
+        let selected = items.get(self.slash_sel.min(items.len().saturating_sub(1)));
+        let text = self.input.read(cx).value().to_string();
+        let action = slash::enter_action(&text, selected);
+        self.slash_apply(action, window, cx);
+    }
+
+    /// Tab while the suggestions are open: complete without sending.
+    fn slash_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let items = self.slash_items(cx);
+        if let Some(cmd) = items.get(self.slash_sel.min(items.len().saturating_sub(1))) {
+            self.set_composer_text(&slash::completion_text(cmd), window, cx);
+        }
+    }
+
+    fn slash_dismiss(&mut self, cx: &mut Context<Self>) {
+        self.slash_dismissed = Some(self.input.read(cx).value().to_string());
         cx.notify();
     }
 
@@ -1222,10 +1387,131 @@ impl ChatPane {
         div().id(("chat-attachment", ix)).relative().group(group).child(body).child(badge).into_any_element()
     }
 
+    /// The suggestion list above the composer.
+    fn render_slash_popup(&self, items: &[SlashCommand], lang: Language, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if items.is_empty() {
+            return None;
+        }
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        let (fg, muted) = (cx.theme().foreground, rgb(palette.muted));
+        let text = self.input.read(cx).value().to_string();
+        let token = slash::typed_token(&text).unwrap_or_default().to_owned();
+        let sel = self.slash_sel.min(items.len() - 1);
+        let pill = |label: &'static str| {
+            div()
+                .flex_shrink_0()
+                .px(px(6.))
+                .rounded(px(4.))
+                .bg(rgb(palette.hover))
+                .text_size(px(10.5))
+                .text_color(muted)
+                .child(label)
+        };
+        let rows: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| {
+                let (pre, mid, post) = match slash::match_span(&cmd.name, &token) {
+                    Some(r) => (&cmd.name[..r.start], &cmd.name[r.clone()], &cmd.name[r.end..]),
+                    None => (cmd.name.as_str(), "", ""),
+                };
+                let tag = match cmd.source {
+                    slash::Source::Builtin => None,
+                    s if s.is_skill() => Some(tr(lang, Tr::ChatSlashSkill)),
+                    _ => Some(tr(lang, Tr::ChatSlashCommand)),
+                };
+                let terminal = cmd.opens_dialog(false).then(|| tr(lang, Tr::ChatSlashTerminalBadge));
+                let action = slash::complete_action(cmd);
+                h_flex()
+                    .id(("chat-slash-row", i))
+                    .w_full()
+                    .px_2()
+                    .py(px(4.))
+                    .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .when(i == sel, |row| row.bg(rgb(palette.hover)))
+                    .hover(|style| style.bg(rgb(palette.hover)))
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .font_family(crate::fonts::UI_MONO)
+                            .text_size(px(12.))
+                            .text_color(fg)
+                            .child(format!("/{pre}"))
+                            .child(div().font_weight(FontWeight::BOLD).child(mid.to_owned()))
+                            .child(post.to_owned()),
+                    )
+                    .children(cmd.args_hint.clone().map(|hint| {
+                        div()
+                            .flex_shrink_0()
+                            .font_family(crate::fonts::UI_MONO)
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child(hint)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(cmd.description.clone()),
+                    )
+                    .children(tag.map(pill))
+                    .children(terminal.map(pill))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.slash_apply(action.clone(), window, cx);
+                        this.focus_composer(window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            v_flex()
+                .w_full()
+                .max_w(px(COLUMN_W))
+                .py_1()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(palette.border))
+                .bg(rgb(palette.panel))
+                .shadow_md()
+                .child(
+                    v_flex()
+                        .id(("chat-slash-list", self.term))
+                        .w_full()
+                        .max_h(px(SLASH_POPUP_H))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.slash_scroll)
+                        .children(rows),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The short note above the composer, until it expires.
+    fn render_note(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (text, _) = self.note.as_ref().filter(|(_, at)| at.elapsed() < HINT_TTL)?;
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        Some(
+            div()
+                .w_full()
+                .max_w(px(COLUMN_W))
+                .px_2()
+                .text_size(px(11.5))
+                .text_color(rgb(palette.muted))
+                .child(text.clone())
+                .into_any_element(),
+        )
+    }
+
     fn render_composer(&self, working: bool, lang: Language, cx: &mut Context<Self>) -> AnyElement {
         let palette = crate::theme::palette(settings::get(cx).theme);
         let term = self.term;
         let can_send = should_send(self.input.read(cx).value().as_ref(), !self.attachments.is_empty());
+        let popup_open = !self.slash_items(cx).is_empty();
         let chips = (!self.attachments.is_empty()).then(|| {
             // The viewer walks through the image attachments only.
             let images: Vec<ChatImage> =
@@ -1283,7 +1569,39 @@ impl ChatPane {
                             .tooltip(tr(lang, Tr::ChatAttach))
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick_files(cx))),
                     ))
-                    .child(div().flex_1().min_w_0().child(input))
+                    .child(
+                        div()
+                            .id(("chat-composer-input", term))
+                            .flex_1()
+                            .min_w_0()
+                            // While suggestions are open they own these keys (the capture phase
+                            // runs before the textarea's own bindings); otherwise nothing is touched.
+                            .when(popup_open, |el| {
+                                el.capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                    this.slash_move(false, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                    this.slash_move(true, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                    this.slash_tab(window, cx);
+                                    cx.stop_propagation();
+                                }))
+                                .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                                    this.slash_dismiss(cx);
+                                    cx.stop_propagation();
+                                }))
+                                .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                                    if !action.shift && !action.secondary {
+                                        this.slash_enter(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                            })
+                            .child(input),
+                    )
                     .when(working, |row| {
                         row.child(slot(
                             Button::new(("chat-stop", term))
@@ -1344,6 +1662,9 @@ impl Render for ChatPane {
             Some((_, qs)) => self.render_question_card(qs, lang, cx),
             None => self.render_permission_card(tool, detail, lang, cx),
         });
+        let slash_items = self.slash_items(cx);
+        let popup = self.render_slash_popup(&slash_items, lang, cx);
+        let note = self.render_note(cx);
         let composer = self.render_composer(working, lang, cx);
         let viewer = self.render_viewer(lang, window, cx);
         v_flex()
@@ -1370,6 +1691,8 @@ impl Render for ChatPane {
                     .children(queued_msgs)
                     .children(live)
                     .children(card)
+                    .children(note)
+                    .children(popup)
                     .child(composer),
             )
             .children(viewer)
