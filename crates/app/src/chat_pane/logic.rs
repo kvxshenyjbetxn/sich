@@ -58,16 +58,189 @@ pub fn permission_keys(choice: PermissionChoice) -> &'static [u8] {
 /// How a question card can be answered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuestionMode {
-    /// One digit key selects and submits an option.
-    Buttons,
-    /// Multi-question, multi-select or too many options: answer in the terminal.
+    /// One single-choice question: clicking an option sends its digit at once.
+    Instant,
+    /// Choose in the card, then send the whole answer step by step.
+    Form,
+    /// Nothing to choose from or too many options for one digit key: answer in the terminal.
     TerminalOnly,
 }
 
 pub fn question_mode(questions: &[Question]) -> QuestionMode {
+    // "Other" sits on the row after the last option and needs a digit too.
+    if questions.is_empty() || questions.iter().any(|q| q.options.is_empty() || q.options.len() > 8) {
+        return QuestionMode::TerminalOnly;
+    }
     match questions {
-        [q] if !q.multi_select && q.options.len() <= 9 => QuestionMode::Buttons,
-        _ => QuestionMode::TerminalOnly,
+        [q] if !q.multi_select => QuestionMode::Instant,
+        _ => QuestionMode::Form,
+    }
+}
+
+/// The user's answer to one question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuestionAnswer {
+    /// Option index (0-based) of a single-choice question.
+    Single(usize),
+    /// Free text typed into "Other" of a single-choice question.
+    SingleOther(String),
+    /// Options (0-based) ticked on a multi-select question, plus optional "Other" text.
+    Multi { picked: Vec<usize>, other: Option<String> },
+}
+
+/// One write into the terminal. Steps must reach the PTY separately, with a pause between them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyStep {
+    Bytes(Vec<u8>),
+    /// Text sent as a bracketed paste.
+    Paste(String),
+}
+
+/// Pause between two steps: Claude Code drops keys that arrive in one chunk.
+pub const KEY_STEP_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Single line of text safe to paste into Claude's inline field: line breaks and tabs become
+/// spaces, other control characters (ESC included, so the paste cannot be closed early) go away.
+pub fn sanitize_other(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect();
+    cleaned.trim().to_string()
+}
+
+/// The digit key of the 0-based row `index`; `None` past 9.
+fn row_digit(index: usize) -> Option<Vec<u8>> {
+    option_key(index + 1).map(|k| k.to_vec())
+}
+
+/// The key steps that answer every question, in order, finishing with the review tab's Enter
+/// when there are 2+ questions. `None` when the answers do not fit the questions or are unfinished.
+pub fn answer_steps(questions: &[Question], answers: &[QuestionAnswer]) -> Option<Vec<KeyStep>> {
+    if questions.is_empty() || questions.len() != answers.len() {
+        return None;
+    }
+    let many = questions.len() > 1;
+    let mut steps = Vec::new();
+    for (q, answer) in questions.iter().zip(answers) {
+        let other_row = q.options.len();
+        match (q.multi_select, answer) {
+            (false, QuestionAnswer::Single(k)) => {
+                if *k >= q.options.len() {
+                    return None;
+                }
+                steps.push(KeyStep::Bytes(row_digit(*k)?));
+            }
+            (false, QuestionAnswer::SingleOther(text)) => {
+                let text = sanitize_other(text);
+                if text.is_empty() {
+                    return None;
+                }
+                steps.push(KeyStep::Bytes(row_digit(other_row)?));
+                steps.push(KeyStep::Paste(text));
+                steps.push(KeyStep::Bytes(b"\r".to_vec()));
+            }
+            (true, QuestionAnswer::Multi { picked, other }) => {
+                let mut picked = picked.clone();
+                picked.sort_unstable();
+                picked.dedup();
+                if picked.iter().any(|&k| k >= q.options.len()) {
+                    return None;
+                }
+                let other = match other {
+                    Some(text) => {
+                        let text = sanitize_other(text);
+                        if text.is_empty() {
+                            return None;
+                        }
+                        Some(text)
+                    }
+                    None => None,
+                };
+                if picked.is_empty() && other.is_none() {
+                    return None;
+                }
+                for k in picked {
+                    steps.push(KeyStep::Bytes(row_digit(k)?));
+                }
+                let has_other = other.is_some();
+                if let Some(text) = other {
+                    steps.push(KeyStep::Bytes(row_digit(other_row)?));
+                    steps.push(KeyStep::Paste(text));
+                }
+                steps.push(KeyStep::Bytes(b"\t".to_vec()));
+                // Typed "Other" text keeps focus on the Next row; the only question has a Submit row.
+                if has_other || !many {
+                    steps.push(KeyStep::Bytes(b"\r".to_vec()));
+                }
+            }
+            _ => return None,
+        }
+    }
+    if many {
+        steps.push(KeyStep::Bytes(b"\r".to_vec()));
+    }
+    Some(steps)
+}
+
+/// Every question has a valid answer.
+pub fn answers_complete(questions: &[Question], answers: &[Option<QuestionAnswer>]) -> bool {
+    let Some(answers) = answers.iter().cloned().collect::<Option<Vec<_>>>() else { return false };
+    answer_steps(questions, &answers).is_some()
+}
+
+/// What the user has clicked/typed for one question so far.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestionDraft {
+    /// Chosen option of a single-choice question.
+    pub single: Option<usize>,
+    /// Ticked options of a multi-select question.
+    pub multi: std::collections::BTreeSet<usize>,
+    /// The "Other" row is selected (single) or ticked (multi).
+    pub other_on: bool,
+}
+
+impl QuestionDraft {
+    /// Selects option `i` of a single-choice question (clears "Other").
+    pub fn select(&mut self, i: usize) {
+        self.single = Some(i);
+        self.other_on = false;
+    }
+
+    /// Selects the "Other" row of a single-choice question.
+    pub fn select_other(&mut self) {
+        self.single = None;
+        self.other_on = true;
+    }
+
+    /// Ticks or unticks option `i` of a multi-select question.
+    pub fn toggle(&mut self, i: usize) {
+        if !self.multi.remove(&i) {
+            self.multi.insert(i);
+        }
+    }
+
+    pub fn toggle_other(&mut self) {
+        self.other_on = !self.other_on;
+    }
+
+    /// The answer so far; `other_text` is the content of the "Other" input.
+    pub fn answer(&self, q: &Question, other_text: &str) -> Option<QuestionAnswer> {
+        if q.multi_select {
+            let other = self.other_on.then(|| other_text.to_string());
+            if self.multi.is_empty() && other.is_none() {
+                return None;
+            }
+            return Some(QuestionAnswer::Multi { picked: self.multi.iter().copied().collect(), other });
+        }
+        if self.other_on {
+            return Some(QuestionAnswer::SingleOther(other_text.to_string()));
+        }
+        self.single.map(QuestionAnswer::Single)
     }
 }
 
@@ -403,13 +576,155 @@ mod tests {
     }
 
     #[test]
-    fn question_mode_is_safe_only_for_one_single_select_question() {
-        assert_eq!(question_mode(&[question(false, 3)]), QuestionMode::Buttons);
-        assert_eq!(question_mode(&[question(false, 9)]), QuestionMode::Buttons);
-        assert_eq!(question_mode(&[question(false, 10)]), QuestionMode::TerminalOnly);
-        assert_eq!(question_mode(&[question(true, 3)]), QuestionMode::TerminalOnly);
-        assert_eq!(question_mode(&[question(false, 2), question(false, 2)]), QuestionMode::TerminalOnly);
+    fn question_mode_picks_the_way_to_answer() {
+        assert_eq!(question_mode(&[question(false, 3)]), QuestionMode::Instant);
+        assert_eq!(question_mode(&[question(false, 8)]), QuestionMode::Instant);
+        assert_eq!(question_mode(&[question(false, 9)]), QuestionMode::TerminalOnly);
+        assert_eq!(question_mode(&[question(true, 3)]), QuestionMode::Form);
+        assert_eq!(question_mode(&[question(true, 9)]), QuestionMode::TerminalOnly);
+        assert_eq!(question_mode(&[question(false, 2), question(false, 2)]), QuestionMode::Form);
+        assert_eq!(question_mode(&[question(false, 2), question(false, 0)]), QuestionMode::TerminalOnly);
+        assert_eq!(question_mode(&[question(false, 0)]), QuestionMode::TerminalOnly);
         assert_eq!(question_mode(&[]), QuestionMode::TerminalOnly);
+    }
+
+    fn b(s: &str) -> KeyStep {
+        KeyStep::Bytes(s.as_bytes().to_vec())
+    }
+
+    fn p(s: &str) -> KeyStep {
+        KeyStep::Paste(s.to_string())
+    }
+
+    #[test]
+    fn steps_for_one_single_choice() {
+        let qs = [question(false, 3)];
+        assert_eq!(answer_steps(&qs, &[QuestionAnswer::Single(1)]), Some(vec![b("2")]));
+    }
+
+    #[test]
+    fn steps_for_one_single_other() {
+        let qs = [question(false, 3)];
+        let a = [QuestionAnswer::SingleOther("  Піца\n".into())];
+        assert_eq!(answer_steps(&qs, &a), Some(vec![b("4"), p("Піца"), b("\r")]));
+    }
+
+    #[test]
+    fn steps_for_one_multi() {
+        let qs = [question(true, 3)];
+        let a = [QuestionAnswer::Multi { picked: vec![2, 0, 2], other: None }];
+        assert_eq!(answer_steps(&qs, &a), Some(vec![b("1"), b("3"), b("\t"), b("\r")]));
+    }
+
+    #[test]
+    fn steps_for_one_multi_with_other() {
+        let qs = [question(true, 3)];
+        let a = [QuestionAnswer::Multi { picked: vec![0], other: Some("x".into()) }];
+        assert_eq!(answer_steps(&qs, &a), Some(vec![b("1"), b("4"), p("x"), b("\t"), b("\r")]));
+        let only_other = [QuestionAnswer::Multi { picked: vec![], other: Some("x".into()) }];
+        assert_eq!(answer_steps(&qs, &only_other), Some(vec![b("4"), p("x"), b("\t"), b("\r")]));
+    }
+
+    #[test]
+    fn steps_for_single_then_multi() {
+        let qs = [question(false, 3), question(true, 3)];
+        let a = [QuestionAnswer::Single(1), QuestionAnswer::Multi { picked: vec![0, 2], other: None }];
+        assert_eq!(answer_steps(&qs, &a), Some(vec![b("2"), b("1"), b("3"), b("\t"), b("\r")]));
+    }
+
+    #[test]
+    fn steps_for_other_in_each_of_two_questions() {
+        let qs = [question(false, 3), question(true, 3)];
+        let a = [
+            QuestionAnswer::SingleOther("Піца".into()),
+            QuestionAnswer::Multi { picked: vec![], other: Some("Teal".into()) },
+        ];
+        assert_eq!(
+            answer_steps(&qs, &a),
+            Some(vec![b("4"), p("Піца"), b("\r"), b("4"), p("Teal"), b("\t"), b("\r"), b("\r")])
+        );
+    }
+
+    #[test]
+    fn steps_for_two_single_questions_end_on_the_review_tab() {
+        let qs = [question(false, 2), question(false, 2)];
+        let a = [QuestionAnswer::Single(0), QuestionAnswer::Single(1)];
+        assert_eq!(answer_steps(&qs, &a), Some(vec![b("1"), b("2"), b("\r")]));
+    }
+
+    #[test]
+    fn steps_reject_unfitting_answers() {
+        let single = [question(false, 3)];
+        let multi = [question(true, 3)];
+        let m = |picked: Vec<usize>, other: Option<&str>| QuestionAnswer::Multi { picked, other: other.map(String::from) };
+        // wrong count
+        assert_eq!(answer_steps(&single, &[]), None);
+        assert_eq!(answer_steps(&single, &[QuestionAnswer::Single(0), QuestionAnswer::Single(0)]), None);
+        assert_eq!(answer_steps(&[], &[]), None);
+        // wrong kind
+        assert_eq!(answer_steps(&multi, &[QuestionAnswer::Single(0)]), None);
+        assert_eq!(answer_steps(&multi, &[QuestionAnswer::SingleOther("x".into())]), None);
+        assert_eq!(answer_steps(&single, &[m(vec![0], None)]), None);
+        // out of range
+        assert_eq!(answer_steps(&single, &[QuestionAnswer::Single(3)]), None);
+        assert_eq!(answer_steps(&multi, &[m(vec![0, 3], None)]), None);
+        // digit above 9
+        let wide = [question(false, 9)];
+        assert_eq!(answer_steps(&wide, &[QuestionAnswer::SingleOther("x".into())]), None);
+        assert!(answer_steps(&wide, &[QuestionAnswer::Single(8)]).is_some());
+        // empty
+        assert_eq!(answer_steps(&multi, &[m(vec![], None)]), None);
+        assert_eq!(answer_steps(&multi, &[m(vec![0], Some(" \n "))]), None);
+        assert_eq!(answer_steps(&single, &[QuestionAnswer::SingleOther("\x1b".into())]), None);
+    }
+
+    #[test]
+    fn sanitize_other_makes_one_safe_line() {
+        assert_eq!(sanitize_other("  hi  "), "hi");
+        assert_eq!(sanitize_other("a\nb\r\tc"), "a b  c");
+        assert_eq!(sanitize_other("x\x1b[201~y\x07"), "x[201~y");
+        assert_eq!(sanitize_other("Піца \u{1f355}"), "Піца \u{1f355}");
+        assert_eq!(sanitize_other("\x1b\x00"), "");
+    }
+
+    #[test]
+    fn answers_complete_needs_every_valid_answer() {
+        let qs = [question(false, 2), question(true, 2)];
+        let ok = [Some(QuestionAnswer::Single(0)), Some(QuestionAnswer::Multi { picked: vec![1], other: None })];
+        assert!(answers_complete(&qs, &ok));
+        assert!(!answers_complete(&qs, &[ok[0].clone(), None]));
+        assert!(!answers_complete(&qs, &ok[..1]));
+        let empty_other = [Some(QuestionAnswer::SingleOther("  ".into())), ok[1].clone()];
+        assert!(!answers_complete(&qs, &empty_other));
+    }
+
+    #[test]
+    fn draft_builds_answers() {
+        let single = question(false, 3);
+        let multi = question(true, 3);
+        let mut d = QuestionDraft::default();
+        assert_eq!(d.answer(&single, ""), None);
+        d.select(2);
+        assert_eq!(d.answer(&single, ""), Some(QuestionAnswer::Single(2)));
+        d.select_other();
+        assert_eq!(d.answer(&single, "hey"), Some(QuestionAnswer::SingleOther("hey".into())));
+        d.select(0);
+        assert_eq!(d.answer(&single, "hey"), Some(QuestionAnswer::Single(0)));
+
+        let mut m = QuestionDraft::default();
+        assert_eq!(m.answer(&multi, ""), None);
+        m.toggle(2);
+        m.toggle(0);
+        assert_eq!(m.answer(&multi, ""), Some(QuestionAnswer::Multi { picked: vec![0, 2], other: None }));
+        m.toggle(2);
+        m.toggle_other();
+        assert_eq!(
+            m.answer(&multi, "z"),
+            Some(QuestionAnswer::Multi { picked: vec![0], other: Some("z".into()) })
+        );
+        m.toggle(0);
+        m.toggle_other();
+        assert_eq!(m.answer(&multi, ""), None);
     }
 
     #[test]

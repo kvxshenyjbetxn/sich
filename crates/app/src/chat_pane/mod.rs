@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -51,9 +51,10 @@ pub use logic::{
     permission_keys, should_send,
 };
 use logic::{
-    EFFORT_CHOICES, MODEL_CHOICES, QuestionMode, add_attachments, attachment_name, chip_effort, chip_model,
+    EFFORT_CHOICES, KEY_STEP_DELAY, KeyStep, MODEL_CHOICES, QuestionDraft, QuestionMode, add_attachments, attachment_name, chip_effort, chip_model,
     compose_message, current_effort_choice, current_model_choice, effort_command, is_image_path,
     last_effort_command, last_model_command_after_reply, model_command, option_key, pickers_enabled, question_mode,
+    answer_steps, answers_complete,
 };
 
 /// Width of the centered content column (messages and composer).
@@ -64,6 +65,36 @@ const TOOLBAR_H: f32 = 30.;
 const SPIN_PERIOD: Duration = Duration::from_millis(1000);
 /// How often the transcript file is polled while the chat is shown.
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// How long the card stays disabled after its answer was typed (the transcript catches up).
+const ANSWER_SETTLE: Duration = Duration::from_secs(3);
+
+/// Choices made in the card of the pending AskUserQuestion; dropped when the tool changes.
+struct QuestionCard {
+    /// The pending tool's id.
+    key: String,
+    questions: Vec<Question>,
+    drafts: Vec<QuestionDraft>,
+    /// One "Other" text field per question, created when the row is first selected.
+    inputs: Vec<Option<Entity<InputState>>>,
+    _subs: Vec<Subscription>,
+    /// The answer keys are being typed into the terminal.
+    sending: bool,
+}
+
+impl QuestionCard {
+    fn new(key: String, questions: Vec<Question>) -> Self {
+        let n = questions.len();
+        Self {
+            key,
+            questions,
+            drafts: vec![QuestionDraft::default(); n],
+            inputs: vec![None; n],
+            _subs: Vec::new(),
+            sending: false,
+        }
+    }
+}
 
 /// One entry of a toolbar picker dropdown.
 struct PickerItem {
@@ -102,6 +133,7 @@ pub struct ChatPane {
     following: bool,
     /// Dropped (and so cancelled) when the pane leaves chat mode.
     poller: Option<Task<()>>,
+    question_card: Option<QuestionCard>,
 }
 
 impl ChatPane {
@@ -161,6 +193,7 @@ impl ChatPane {
             viewer_focus: cx.focus_handle(),
             following: true,
             poller: None,
+            question_card: None,
         };
         pane.set_active(true, cx);
         pane
@@ -376,6 +409,146 @@ impl ChatPane {
         if let Some(key) = option_key(n) {
             self.client.send_input(self.term, key.to_vec());
         }
+    }
+
+    /// Keeps the card state in step with the pending question tool (`None` when there is none).
+    fn sync_question_card(&mut self, pending: Option<(&str, &[Question])>) {
+        match pending {
+            None => self.question_card = None,
+            Some((key, questions)) => {
+                if self.question_card.as_ref().is_none_or(|c| c.key != key) {
+                    self.question_card = Some(QuestionCard::new(key.to_string(), questions.to_vec()));
+                }
+            }
+        }
+    }
+
+    fn question_sending(&self) -> bool {
+        self.question_card.as_ref().is_none_or(|c| c.sending)
+    }
+
+    /// Creates the "Other" text field of question `qi` and focuses it.
+    fn ensure_other_input(&mut self, qi: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let lang = settings::language(cx);
+        let Some(card) = self.question_card.as_mut() else { return };
+        let Some(slot) = card.inputs.get_mut(qi) else { return };
+        let input = match slot {
+            Some(input) => input.clone(),
+            None => {
+                let input =
+                    cx.new(|cx| InputState::new(window, cx).placeholder(tr(lang, Tr::ChatOtherPlaceholder)));
+                let sub = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, _, cx| match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.submit_answer(cx),
+                    _ => {}
+                });
+                card.inputs[qi] = Some(input.clone());
+                card._subs.push(sub);
+                input
+            }
+        };
+        input.focus_handle(cx).focus(window, cx);
+    }
+
+    /// Option `i` (0-based) of question `qi` was clicked.
+    fn question_pick(&mut self, qi: usize, i: usize, cx: &mut Context<Self>) {
+        if self.question_sending() {
+            return;
+        }
+        let Some(card) = self.question_card.as_mut() else { return };
+        let Some(q) = card.questions.get(qi) else { return };
+        if q.multi_select {
+            card.drafts[qi].toggle(i);
+        } else if question_mode(&card.questions) == QuestionMode::Instant {
+            card.sending = true;
+            self.pick_option(i + 1);
+            self.settle_question_card(cx);
+        } else {
+            card.drafts[qi].select(i);
+        }
+        cx.notify();
+    }
+
+    /// The "Other" row of question `qi` was clicked.
+    fn question_pick_other(&mut self, qi: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question_sending() {
+            return;
+        }
+        let Some(card) = self.question_card.as_mut() else { return };
+        let Some(q) = card.questions.get(qi) else { return };
+        let draft = &mut card.drafts[qi];
+        if q.multi_select {
+            draft.toggle_other();
+        } else {
+            draft.select_other();
+        }
+        if draft.other_on {
+            self.ensure_other_input(qi, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Current answers of the card (`None` for questions not answered yet).
+    fn question_answers(&self, cx: &App) -> Vec<Option<logic::QuestionAnswer>> {
+        let Some(card) = &self.question_card else { return Vec::new() };
+        card.questions
+            .iter()
+            .zip(&card.drafts)
+            .zip(&card.inputs)
+            .map(|((q, draft), input)| {
+                let text = input.as_ref().map(|i| i.read(cx).value().to_string()).unwrap_or_default();
+                draft.answer(q, &text)
+            })
+            .collect()
+    }
+
+    /// Types the chosen answers into the terminal, one key step at a time.
+    fn submit_answer(&mut self, cx: &mut Context<Self>) {
+        if self.question_sending() {
+            return;
+        }
+        let answers = self.question_answers(cx);
+        let Some(card) = self.question_card.as_mut() else { return };
+        if !answers_complete(&card.questions, &answers) {
+            return;
+        }
+        let answers: Vec<_> = answers.into_iter().flatten().collect();
+        let Some(steps) = answer_steps(&card.questions, &answers) else { return };
+        card.sending = true;
+        let (client, term) = (self.client.clone(), self.term);
+        cx.spawn(async move |this, cx| {
+            for (ix, step) in steps.into_iter().enumerate() {
+                if ix > 0 {
+                    cx.background_executor().timer(KEY_STEP_DELAY).await;
+                }
+                match step {
+                    KeyStep::Bytes(bytes) => client.send_input(term, bytes),
+                    KeyStep::Paste(text) => {
+                        let sent = this.update(cx, |pane, cx| pane.view.update(cx, |v, cx| v.paste_text(&text, cx)));
+                        if sent.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = this.update(cx, |pane, cx| pane.settle_question_card(cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Re-enables the card after a pause, in case the answer did not close the question.
+    fn settle_question_card(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ANSWER_SETTLE).await;
+            let _ = this.update(cx, |pane, cx| {
+                if let Some(card) = pane.question_card.as_mut() {
+                    card.sending = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn interrupt(&self) {
@@ -694,11 +867,57 @@ impl ChatPane {
             .into_any_element()
     }
 
+    /// A clickable option row: radio/checkbox icon, label and muted description.
+    #[allow(clippy::too_many_arguments)]
+    fn question_row(
+        &self,
+        id: (&'static str, usize),
+        checkbox: bool,
+        selected: bool,
+        label: String,
+        description: Option<String>,
+        enabled: bool,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let icon = match (checkbox, selected) {
+            (true, true) => Ic::SquareCheck,
+            (true, false) => Ic::Square,
+            (false, true) => Ic::CircleDot,
+            (false, false) => Ic::Circle,
+        };
+        let icon_color = if selected { theme.primary } else { theme.muted_foreground };
+        let hover = theme.foreground.opacity(0.07);
+        h_flex()
+            .id(id)
+            .w_full()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .items_center()
+            .rounded(px(6.))
+            .child(Icon::new(icon).size(px(14.)).text_color(icon_color))
+            .child(div().flex_shrink_0().text_size(px(13.)).text_color(theme.foreground).child(label))
+            .children(description.map(|d| {
+                div().min_w_0().text_size(px(11.5)).text_color(theme.muted_foreground).child(d)
+            }))
+            .when(enabled, |row| {
+                row.cursor_pointer().hover(move |s| s.bg(hover)).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| on_click(this, window, cx),
+                ))
+            })
+            .when(!enabled, |row| row.opacity(0.6))
+            .into_any_element()
+    }
+
     /// Warning card shown while Claude asks a question (AskUserQuestion).
     fn render_question_card(&self, questions: &[Question], lang: Language, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let term = self.term;
         let mode = question_mode(questions);
+        let sending = self.question_card.as_ref().is_none_or(|c| c.sending);
+        let enabled = !sending;
         let mut card = v_flex()
             .w_full()
             .max_w(px(COLUMN_W))
@@ -717,7 +936,7 @@ impl ChatPane {
                 );
             }
             block = block.child(div().text_size(px(13.)).text_color(theme.foreground).child(q.question.clone()));
-            if mode == QuestionMode::TerminalOnly || qi > 0 {
+            if mode == QuestionMode::TerminalOnly {
                 block = block.children(q.options.iter().enumerate().map(|(i, o)| {
                     div()
                         .text_size(px(12.))
@@ -727,28 +946,69 @@ impl ChatPane {
                             None => format!("{}. {}", i + 1, o.label),
                         })
                 }));
-            } else {
-                block = block.child(v_flex().w_full().gap_1().children(q.options.iter().enumerate().map(|(i, o)| {
-                    let n = i + 1;
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            Button::new(("chat-question-option", term as usize * 16 + n))
-                                .ghost()
-                                .small()
-                                .label(format!("{n}. {}", o.label))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, _| this.pick_option(n))),
-                        )
-                        .children(o.description.clone().map(|d| {
-                            div().min_w_0().text_size(px(11.5)).text_color(theme.muted_foreground).child(d)
-                        }))
-                })));
+                card = card.child(block);
+                continue;
             }
-            card = card.child(block);
+            let draft = self.question_card.as_ref().and_then(|c| c.drafts.get(qi)).cloned().unwrap_or_default();
+            let input = self.question_card.as_ref().and_then(|c| c.inputs.get(qi)).cloned().flatten();
+            let base = term as usize * 10_000 + qi * 100;
+            let mut rows = v_flex().w_full().gap_0p5();
+            for (i, o) in q.options.iter().enumerate() {
+                let selected = if q.multi_select { draft.multi.contains(&i) } else { draft.single == Some(i) };
+                rows = rows.child(self.question_row(
+                    ("chat-question-option", base + i),
+                    q.multi_select,
+                    selected,
+                    o.label.clone(),
+                    o.description.clone(),
+                    enabled,
+                    move |this, _, cx| this.question_pick(qi, i, cx),
+                    cx,
+                ));
+            }
+            rows = rows.child(self.question_row(
+                ("chat-question-option", base + q.options.len()),
+                q.multi_select,
+                draft.other_on,
+                tr(lang, Tr::ChatOther).to_string(),
+                None,
+                enabled,
+                move |this, window, cx| this.question_pick_other(qi, window, cx),
+                cx,
+            ));
+            if draft.other_on && let Some(input) = input {
+                let mut line = h_flex().w_full().gap_2().pl_7().pr_2().items_center().child(
+                    div().flex_1().min_w_0().child(Input::new(&input).small().disabled(sending)),
+                );
+                if mode == QuestionMode::Instant {
+                    let ready = enabled && answers_complete(questions, &self.question_answers(cx));
+                    line = line.child(
+                        Button::new(("chat-question-send", term))
+                            .primary()
+                            .small()
+                            .icon(Icon::new(Ic::ArrowUp).size(px(14.)))
+                            .tooltip(tr(lang, Tr::ChatSend))
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_answer(cx))),
+                    );
+                }
+                rows = rows.child(line);
+            }
+            card = card.child(block.child(rows));
         }
-        let mut actions = h_flex().gap_2().flex_wrap();
-        let terminal_label = if mode == QuestionMode::Buttons { Tr::ChatOther } else { Tr::ChatAnswerInTerminal };
+        let mut actions = h_flex().gap_2().flex_wrap().items_center();
+        if mode == QuestionMode::Form {
+            let ready = enabled && answers_complete(questions, &self.question_answers(cx));
+            actions = actions.child(
+                Button::new(("chat-question-answer", term))
+                    .primary()
+                    .small()
+                    .label(tr(lang, if sending { Tr::ChatAnswering } else { Tr::ChatAnswer }))
+                    .disabled(!ready)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_answer(cx))),
+            );
+        }
+        let terminal_label = if mode == QuestionMode::TerminalOnly { Tr::ChatAnswerInTerminal } else { Tr::ChatOpenTerminal };
         actions = actions.child(
             Button::new(("chat-question-terminal", term))
                 .ghost()
@@ -955,12 +1215,16 @@ impl Render for ChatPane {
         let live = working.then(|| self.render_live_strip(detail.clone(), cx));
         let snap = self.snapshot.clone();
         let tool = snap.as_ref().and_then(|s| s.transcript.last_pending_tool()).map(|t| (t.name.as_str(), t.summary.as_str()));
-        let questions = snap.as_ref().and_then(|s| match s.transcript.last_pending_tool().map(|t| &t.detail) {
-            Some(ToolDetail::Question(qs)) => Some(qs.clone()),
-            _ => None,
+        let questions = snap.as_ref().and_then(|s| {
+            let t = s.transcript.last_pending_tool()?;
+            match &t.detail {
+                ToolDetail::Question(qs) => Some((t.key.clone(), qs.clone())),
+                _ => None,
+            }
         });
+        self.sync_question_card(questions.as_ref().map(|(key, qs)| (key.as_str(), qs.as_slice())));
         let card = waiting.then(|| match &questions {
-            Some(qs) => self.render_question_card(qs, lang, cx),
+            Some((_, qs)) => self.render_question_card(qs, lang, cx),
             None => self.render_permission_card(tool, detail, lang, cx),
         });
         let composer = self.render_composer(working, lang, cx);
