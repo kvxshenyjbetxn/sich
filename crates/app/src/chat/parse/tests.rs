@@ -794,3 +794,25 @@ fn compact_summary_record_is_the_compacted_notice() {
     let t = build(&[rec]);
     assert!(matches!(&t.items[..], [ChatItem::Notice(n)] if n.kind == NoticeKind::Compacted));
 }
+
+/// Claude 2.1.346 writes some local commands (e.g. `/context` as the first thing in a session)
+/// as `system` records with subtype `local_command` and the tags in top-level `content`.
+#[test]
+fn system_local_command_records_become_command_notices() {
+    let cmd = json!({"type": "system", "subtype": "local_command", "uuid": "lc1", "sessionId": "s1", "level": "info",
+        "content": "<command-name>/context</command-name>\n<command-message>context</command-message>\n<command-args></command-args>"});
+    let out = json!({"type": "system", "subtype": "local_command", "uuid": "lc2", "sessionId": "s1", "level": "info",
+        "content": "<local-command-stdout>\u{1b}[1mContext usage\u{1b}[0m</local-command-stdout>"});
+    let meta = with(user("lc3", json!(CONTEXT_MD)), "isMeta", json!(true));
+    let t = build(&[cmd, out, meta]);
+    match &t.items[..] {
+        [ChatItem::Notice(c), ChatItem::Notice(o)] => {
+            assert_eq!((c.kind, c.text.as_str()), (NoticeKind::SlashCommand, "/context"));
+            assert_eq!(o.kind, NoticeKind::CommandMarkdown);
+        }
+        other => panic!("{other:?}"),
+    }
+    let t = build(&[json!({"type": "system", "subtype": "local_command", "uuid": "lc4", "sessionId": "s1",
+        "content": "<local-command-stdout>Closed memory</local-command-stdout>"})]);
+    assert!(matches!(&t.items[..], [ChatItem::Notice(n)] if n.kind == NoticeKind::CommandOutput && n.text == "Closed memory"));
+}

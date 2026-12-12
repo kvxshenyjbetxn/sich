@@ -142,6 +142,15 @@ impl Builder {
                         status: None,
                         ts_ms: ts,
                     }));
+                } else if v.get("subtype").and_then(Value::as_str) == Some("local_command") {
+                    // Same tags as a user-record command, only stored as a system record.
+                    let cleaned = clean_user_text(text);
+                    if let Some(cmd) = cleaned.command {
+                        self.notice(&format!("{base}#cmd"), NoticeKind::SlashCommand, cmd);
+                    }
+                    for out in cleaned.outputs {
+                        self.notice(&format!("{base}#out"), NoticeKind::CommandOutput, out);
+                    }
                 } else if is_error && !text.is_empty() && !hidden_meta {
                     self.notice(&base, NoticeKind::Error, text.to_owned());
                 }
