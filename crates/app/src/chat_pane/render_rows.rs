@@ -241,8 +241,9 @@ fn image_strip(images: &[ChatImage], ix: usize, env: &RowEnv) -> Option<AnyEleme
 
 fn user_row(m: &crate::chat::UserMsg, ix: usize, env: &RowEnv) -> AnyElement {
     let chip = image_strip(&m.images, ix, env);
-    let text = (!m.text.trim().is_empty()).then(|| {
-        TextView::markdown(md_id("chat-md", &m.key), SharedString::from(user_markdown(&m.text))).selectable(true)
+    let prompt = super::logic::strip_paste_markers(&m.text);
+    let text = (!prompt.trim().is_empty()).then(|| {
+        TextView::markdown(md_id("chat-md", &m.key), SharedString::from(user_markdown(&prompt))).selectable(true)
     });
     let group = group_name(ix, &m.key);
     div()

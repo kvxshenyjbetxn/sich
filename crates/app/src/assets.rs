@@ -71,10 +71,15 @@ pub const AGENT_SVGS: &[(&str, &[u8])] = &[
     ("agents/omp.svg", include_bytes!("../assets/agents/omp.svg")),
 ];
 
+pub const STOP_ICON: &str = "icons/stop.svg";
+
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path == STOP_ICON {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/stop.svg"))));
+        }
         if let Some((_, bytes)) = AGENT_SVGS.iter().find(|(p, _)| *p == path) {
             return Ok(Some(Cow::Borrowed(*bytes)));
         }
@@ -87,6 +92,9 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         let mut paths = gpui_kit::assets::Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        if STOP_ICON.starts_with(path) {
+            paths.push(STOP_ICON.into());
+        }
         paths.extend(AGENT_SVGS.iter().filter(|(p, _)| p.starts_with(path)).map(|(p, _)| SharedString::from(*p)));
         paths.sort();
         paths.dedup();
@@ -97,6 +105,13 @@ impl AssetSource for AppAssets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_icon_is_embedded_and_tintable() {
+        let svg = AppAssets.load(STOP_ICON).unwrap().expect("stop icon must be registered");
+        assert!(std::str::from_utf8(&svg).unwrap().contains(r#"fill="currentColor""#));
+        assert!(AppAssets.list("icons/").unwrap().iter().any(|path| path.as_ref() == STOP_ICON));
+    }
 
     #[test]
     fn worker_banner_timer_icon_is_registered() {

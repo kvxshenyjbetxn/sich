@@ -41,7 +41,7 @@ pub fn quote_for_composer(existing: &str, selection: &str) -> Option<String> {
 
 /// Raw text of a user message.
 pub fn user_copy(text: &str) -> String {
-    normalize(text).trim_end().to_string()
+    normalize(&super::logic::strip_paste_markers(text)).trim_end().to_string()
 }
 
 fn input_text(tool: &ToolCall) -> String {
@@ -220,6 +220,11 @@ mod tests {
         let q = quote_for_composer("", &long).unwrap();
         assert!(q.ends_with("\u{2026}\n\n"));
         assert_eq!(q.chars().filter(|c| *c == '\u{44e}').count(), MAX_QUOTE_CHARS);
+    }
+
+    #[test]
+    fn user_copy_omits_paste_wrappers() {
+        assert_eq!(user_copy("<pasted_content id=\"aa\">\nhello\n</pasted_content id=\"aa\">"), "hello");
     }
 
     #[test]

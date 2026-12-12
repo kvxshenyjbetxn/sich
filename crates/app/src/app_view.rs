@@ -13,7 +13,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
-    AppContext as _, ClickEvent, Context, Entity, ExternalPaths, InteractiveElement as _, IntoElement,
+    AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Focusable as _, InteractiveElement as _, IntoElement,
     CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Render,
     PlatformInput, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, WindowBounds,
     div, px,
@@ -242,6 +242,16 @@ pub struct AppView {
     /// Newer release found by an update check; retained if the toast is dismissed.
     update_available: Option<updater::Release>,
     update_flow: Option<Arc<UpdateFlow>>,
+}
+
+enum FocusLocation {
+    None,
+    ThisTerminalView,
+    Elsewhere,
+}
+
+fn should_focus_composer(is_focused_terminal: bool, chat_became_active: bool, focus: FocusLocation) -> bool {
+    is_focused_terminal && chat_became_active && matches!(focus, FocusLocation::None | FocusLocation::ThisTerminalView)
 }
 
 impl AppView {
@@ -1341,15 +1351,22 @@ impl AppView {
             chat.update(cx, |chat, cx| chat.set_active(mode == PaneMode::Chat, cx));
         }
         self.activate_terminal(id, window, cx);
-        if mode == PaneMode::Chat && let Some(chat) = self.chat_panes.get(&id) {
-            chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
-        }
         cx.notify();
     }
 
     pub(crate) fn toggle_pane_mode(&mut self, id: TermId, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mode) = self.chat_toggle_state(id, cx) {
             self.set_pane_mode(id, mode.toggled(), window, cx);
+        }
+    }
+
+    fn focus_pane_content(&self, id: TermId, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat) = self.chat_panes.get(&id)
+            && self.chat_toggle_state(id, cx) == Some(PaneMode::Chat)
+        {
+            chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        } else if let Some(view) = self.views.get(&id) {
+            view.update(cx, |view, cx| view.focus(window, cx));
         }
     }
 
@@ -1385,9 +1402,7 @@ impl AppView {
         self.ws.set_active(&key, id);
         self.deactivate_tab(&key, cx);
         self.focused = Some(id);
-        if let Some(view) = self.views.get(&id) {
-            view.update(cx, |v, cx| v.focus(window, cx));
-        }
+        self.focus_pane_content(id, window, cx);
         cx.notify();
     }
 
@@ -1867,15 +1882,32 @@ impl AppView {
         self.chat_panes.retain(|id, _| ids.contains(id));
         for entry in &snap.terminals {
             let id = entry.info.id;
-            if let Some(chat) = self.chat_panes.get(&id) {
+            let active = self.pane_mode_of(entry, cx) == PaneMode::Chat;
+            let became_active = if let Some(chat) = self.chat_panes.get(&id) {
                 let agent = entry.info.agent.clone();
-                let active = self.pane_mode_of(entry, cx) == PaneMode::Chat;
                 chat.update(cx, |chat, cx| {
                     chat.set_agent(agent, cx);
-                    chat.set_active(active, cx);
-                });
-            } else if self.pane_mode_of(entry, cx) == PaneMode::Chat {
+                    chat.set_active(active, cx)
+                })
+            } else if active {
                 self.ensure_chat_pane(id, window, cx);
+                self.chat_panes.contains_key(&id)
+            } else {
+                false
+            };
+            if became_active {
+                let focus = if window.has_active_dialog(cx) {
+                    FocusLocation::Elsewhere
+                } else if window.focused(cx).is_none() {
+                    FocusLocation::None
+                } else if self.views.get(&id).is_some_and(|view| view.focus_handle(cx).is_focused(window)) {
+                    FocusLocation::ThisTerminalView
+                } else {
+                    FocusLocation::Elsewhere
+                };
+                if should_focus_composer(self.focused == Some(id), became_active, focus) {
+                    self.focus_pane_content(id, window, cx);
+                }
             }
         }
         self.ws.prune(&ids);
@@ -1919,8 +1951,8 @@ impl AppView {
             let active = self.ws.active_in(&self.ws.selected, &ws_ids);
             if active != self.focused {
                 self.focused = active;
-                if let Some(view) = active.and_then(|a| self.views.get(&a)) {
-                    view.update(cx, |v, cx| v.focus(window, cx));
+                if let Some(id) = active {
+                    self.focus_pane_content(id, window, cx);
                 }
             }
             if active.is_none() && had_nonterminal_focus {
@@ -2854,10 +2886,8 @@ impl AppView {
         self.right_panel.open = !self.right_panel.open;
         self.right_dragging = false;
         self.sync_right_worktree(cx);
-        if !self.right_panel.open {
-            if let Some(view) = self.focused.and_then(|id| self.views.get(&id)) {
-                view.update(cx, |view, cx| view.focus(window, cx));
-            }
+        if !self.right_panel.open && let Some(id) = self.focused {
+            self.focus_pane_content(id, window, cx);
         }
         self.sidebar_changed(cx);
     }
@@ -3069,6 +3099,19 @@ mod issues_agent;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_activation_only_takes_unclaimed_or_own_terminal_focus() {
+        use FocusLocation::*;
+        for selected in [false, true] {
+            for became_active in [false, true] {
+                let expected = selected && became_active;
+                assert_eq!(should_focus_composer(selected, became_active, None), expected);
+                assert_eq!(should_focus_composer(selected, became_active, ThisTerminalView), expected);
+                assert!(!should_focus_composer(selected, became_active, Elsewhere));
+            }
+        }
+    }
 
     #[test]
     fn restore_waits_for_terminals_and_projects() {

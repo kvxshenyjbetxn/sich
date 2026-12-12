@@ -1,6 +1,7 @@
 //! Pure decisions of the chat view: when it is available, which mode a pane shows, and which
 //! bytes the chat buttons send to the terminal.
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::ImageFormat;
@@ -8,6 +9,40 @@ use sich_proto::{AgentKind, AgentState, AgentStatus};
 
 use crate::chat::{ChatItem, NoticeKind, Question};
 use crate::paste_image::path_text;
+
+/// Hide Claude's standalone paste delimiters only once their matching end is known.
+pub fn strip_paste_markers(text: &str) -> Cow<'_, str> {
+    if !text.contains("<pasted_content ") {
+        return Cow::Borrowed(text);
+    }
+    let mut lines: Vec<_> = text.split_inclusive('\n').collect();
+    let mut open = Vec::new();
+    for ix in 0..lines.len() {
+        let raw = lines[ix];
+        let line = raw.strip_suffix("\r\n").or_else(|| raw.strip_suffix('\n')).unwrap_or(raw);
+        let closing = line.starts_with("</");
+        let prefix = if closing { "</pasted_content id=\"" } else { "<pasted_content id=\"" };
+        let Some(id) = line.strip_prefix(prefix).and_then(|s| s.strip_suffix("\">")) else { continue };
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if !closing {
+            open.push((id, ix));
+        } else if let Some((_, start)) = open.pop_if(|(key, _)| *key == id) {
+            lines[start] = "";
+            lines[ix] = "";
+        }
+    }
+    let mut result = lines.concat();
+    // A final delimiter with no line ending also owns the separator just before it.
+    if !text.ends_with('\n') && result.ends_with('\n') {
+        result.pop();
+        if result.ends_with('\r') {
+            result.pop();
+        }
+    }
+    Cow::Owned(result)
+}
 
 /// What a terminal pane shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -921,6 +956,41 @@ mod tests {
         assert_eq!(cursor_after_removal(5, &(2..5)), 2);
         assert_eq!(cursor_after_removal(3, &(2..5)), 2);
         assert_eq!(cursor_after_removal(1, &(2..5)), 1);
+    }
+
+    #[test]
+    fn empty_or_edited_composer_removes_orphaned_attachments() {
+        let mut files = vec![att("[Image #1]", "/a.png"), att("[Image #2]", "/b.png")];
+        assert!(retain_present(&mut files, "[Image #] [Image #2]"));
+        assert_eq!(files, vec![att("[Image #2]", "/b.png")]);
+        assert!(retain_present(&mut files, ""));
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn strips_only_paste_marker_lines_and_preserves_line_endings() {
+        let block = "<pasted_content id=\"6f81\">\n  hello\nworld  \n</pasted_content id=\"6f81\">";
+        assert_eq!(strip_paste_markers(block), "  hello\nworld  ");
+        assert_eq!(strip_paste_markers(&format!("before\n{block}\nafter")), "before\n  hello\nworld  \nafter");
+        let two = format!("{block}\nthen\n{}", block.replace("6f81", "ABC"));
+        assert_eq!(strip_paste_markers(&two), "  hello\nworld  \nthen\n  hello\nworld  ");
+        assert_eq!(strip_paste_markers(&block.replace('\n', "\r\n")), "  hello\r\nworld  ");
+        assert_eq!(strip_paste_markers(&format!("{block}\n")), "  hello\nworld  \n");
+    }
+
+    #[test]
+    fn leaves_plain_text_and_unpaired_or_malformed_markers_alone() {
+        for text in [
+            "plain\r\ntext\n",
+            "<pasted_content id=\"a\">\nx\n</pasted_content id=\"b\">",
+            "<pasted_content id=\"a\">\nx",
+            "x\n</pasted_content id=\"a\">",
+            "inline <pasted_content id=\"a\">\nx\n</pasted_content id=\"a\">",
+            "<pasted_content id=\"zz\">\nx\n</pasted_content id=\"zz\">",
+            "<pasted_content id=\"\">\nx\n</pasted_content id=\"\">",
+        ] {
+            assert_eq!(strip_paste_markers(text), text);
+        }
     }
 
     #[test]
