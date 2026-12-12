@@ -179,6 +179,8 @@ struct TerminalInfo { id: TermId, title: String, cwd: PathBuf, cols: u16, rows: 
 - Завершення процесу або видалення терміналу скидає статус у `None`.
 - **Інсталятор** (`sich-hooks::claude_install`): додає наші записи (`{"type":"command","command":"\"<exe>\" hook claude","timeout":5}`) у `~/.claude/settings.json` (або `CLAUDE_CONFIG_DIR`). Лише події, відомі встановленій версії Claude (`claude --version`; невідома версія → стабільний набір). Користувацькі хуки та порядок ключів зберігаються, перед першою зміною створюється `settings.json.sich-backup`, запис атомарний, некоректний JSON не чіпається. Наші записи впізнаються за командою `…/sich[.exe] hook claude`, тож перевстановлення замінює старий шлях.
 
+- Ізольовані екземпляри (непорожній `SICH_CONFIG_DIR` або `SICH_DATA_DIR`) пропускають автоінсталяцію хуків, statusLine і скіла оркестрації та не змінюють довіру Codex під час запуску.
+
 ### Codex hooks
 
 Статус OpenAI Codex CLI відстежується офіційними хуками `hooks.json` (docs: learn.chatgpt.com/docs/hooks); `crates/hooks/src/codex_install.rs`, UI-стан у `crates/app/src/codex_hooks.rs`, перемикач у налаштуваннях (`codex_hooks`, за замовчуванням true; `SICH_NO_HOOK_INSTALL` вимикає автоінсталяцію).

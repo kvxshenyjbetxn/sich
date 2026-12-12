@@ -21,7 +21,15 @@ impl Window {
         let percent = value.get(percent_key)?.as_f64()?;
         Some(Self {
             used_percent: percent.clamp(0.0, 100.0),
-            resets_at: value.get(reset_key).and_then(Value::as_i64).filter(|&at| at > 0),
+            resets_at: value
+                .get(reset_key)
+                .and_then(|v| {
+                    v.as_i64().or_else(|| {
+                        let at = v.as_f64()?;
+                        (at < i64::MAX as f64).then_some(at as i64)
+                    })
+                })
+                .filter(|&at| at > 0),
         })
     }
 }
@@ -136,6 +144,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn accepts_integer_and_fractional_usage_and_reset_times() {
+        for (used, reset, expected) in [
+            (json!(12), json!(1797120000.0), 12.0),
+            (json!(12.5), json!(1797120000), 12.5),
+            (json!(13), json!(1797120000.9), 13.0),
+        ] {
+            let value = json!({"used_percentage": used, "resets_at": reset});
+            assert_eq!(
+                Window::from_json(&value, "used_percentage", "resets_at"),
+                Some(Window { used_percent: expected, resets_at: Some(1797120000) })
+            );
+        }
+    }
 
     #[test]
     fn codex_prefers_named_bucket_and_uses_duration_before_position() {

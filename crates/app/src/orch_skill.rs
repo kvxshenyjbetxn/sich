@@ -172,7 +172,10 @@ pub fn apply(enabled: bool) {
 
 /// Startup: installs (or removes) the skill like the hook installers do.
 pub fn startup(cx: &mut App) {
-    if std::env::var_os(crate::agent_hooks::ENV_NO_INSTALL).is_some_and(|v| !v.is_empty()) {
+    // A disabled skill also writes global settings when removing its allow rules.
+    if crate::agent_hooks::isolated_here()
+        || std::env::var_os(crate::agent_hooks::ENV_NO_INSTALL).is_some_and(|v| !v.is_empty())
+    {
         return;
     }
     let enabled = settings::get(cx).orchestration_skill;
