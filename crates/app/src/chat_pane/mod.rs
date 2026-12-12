@@ -68,6 +68,16 @@ use logic::{
     answer_steps, answers_complete,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+enum ComposerButton {
+    Send,
+    Stop,
+}
+
+fn composer_button(working: bool, can_send: bool) -> ComposerButton {
+    if working && !can_send { ComposerButton::Stop } else { ComposerButton::Send }
+}
+
 /// Width of the centered content column (messages and composer).
 const COLUMN_W: f32 = 760.;
 /// Height of one line of the composer's textarea (its padding included).
@@ -282,12 +292,15 @@ impl ChatPane {
     }
 
     /// The transcript is polled only while the pane shows the chat.
-    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+    /// Returns true on the transition into chat mode.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) -> bool {
         if !active {
             self.poller = None;
         } else if self.poller.is_none() {
             self.start_poller(cx);
+            return true;
         }
+        false
     }
 
     fn feed_input(&self, claude_dir: &Option<std::path::PathBuf>, cx: &gpui_kit::App) -> FeedInput {
@@ -1652,24 +1665,21 @@ impl ChatPane {
                             })
                             .child(input),
                     )
-                    .when(working, |row| {
-                        row.child(slot(
-                            Button::new(("chat-stop", term))
-                                .ghost()
-                                .small()
-                                .label(tr(lang, Tr::ChatStop))
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.interrupt())),
-                        ))
-                    })
-                    .child(slot(
-                        Button::new(("chat-send", term))
+                    .child(slot(match composer_button(working, can_send) {
+                        ComposerButton::Stop => Button::new(("chat-stop", term))
+                            .primary()
+                            .small()
+                            .icon(Icon::default().path(crate::assets::STOP_ICON).size(px(14.)))
+                            .tooltip(tr(lang, Tr::ChatStop))
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, _| this.interrupt())),
+                        ComposerButton::Send => Button::new(("chat-send", term))
                             .primary()
                             .small()
                             .icon(Icon::new(Ic::ArrowUp).size(px(16.)))
                             .tooltip(tr(lang, Tr::ChatSend))
                             .disabled(!can_send)
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx))),
-                    )),
+                    })),
             )
             .into_any_element()
     }
@@ -1746,5 +1756,21 @@ impl Render for ChatPane {
                     .child(composer),
             )
             .children(viewer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_only_replaces_send_while_working_without_a_message() {
+        use ComposerButton::*;
+        assert_eq!(composer_button(false, false), Send);
+        assert_eq!(composer_button(false, true), Send);
+        assert_eq!(composer_button(true, false), Stop);
+        assert_eq!(composer_button(true, true), Send);
+        assert_eq!(composer_button(true, should_send("   ", false)), Stop);
+        assert_eq!(composer_button(true, should_send("", true)), Send);
     }
 }
