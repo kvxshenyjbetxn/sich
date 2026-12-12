@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyElement, ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img, px,
+    AnyElement, App, ImageSource, InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img, px,
 };
 use gpui_kit::Image;
 
@@ -66,36 +66,49 @@ fn data_image(media_type: &str, bytes: &Arc<[u8]>) -> Option<(Arc<Image>, Dims)>
     });
     Some((image, dims))
 }
-
-/// A rounded thumbnail at most `max_w` wide, aspect kept. `None` for images that cannot be
-/// shown (unknown format, a missing file). Clicking a file thumbnail opens it in the system viewer.
-pub fn thumbnail(image: &ChatImage, id: usize, max_w: f32) -> Option<AnyElement> {
-    let (source, dims, open): (ImageSource, Dims, Option<PathBuf>) = match image {
+/// What gpui draws for `image` plus its natural size. `None` for images that cannot be shown
+/// (unknown format, a missing file).
+pub fn image_source(image: &ChatImage) -> Option<(ImageSource, Dims)> {
+    match image {
         ChatImage::Data { media_type, bytes } => {
             let (image, dims) = data_image(media_type, bytes)?;
-            (ImageSource::Image(image), dims, None)
+            Some((ImageSource::Image(image), dims))
         }
         ChatImage::Path(path) => {
             if !path.is_file() {
                 return None;
             }
-            (ImageSource::from(path.clone()), path_dims(path), Some(path.clone()))
+            Some((ImageSource::from(path.clone()), path_dims(path)))
         }
-    };
+    }
+}
+
+/// Natural size of an image file (cached).
+pub fn file_dims(path: &Path) -> Dims {
+    path_dims(path)
+}
+
+/// A rounded thumbnail at most `max_w` wide, aspect kept. `None` for images that cannot be
+/// shown. Clicking it calls `on_open` (the lightbox).
+pub fn thumbnail(
+    image: &ChatImage,
+    id: usize,
+    max_w: f32,
+    on_open: impl Fn(&mut Window, &mut App) + 'static,
+) -> Option<AnyElement> {
+    let (source, dims) = image_source(image)?;
     let (w, h) = fit_width(dims, max_w);
-    let frame = div()
-        .id(("chat-img", id))
-        .w(px(w))
-        .h(px(h))
-        .flex_shrink_0()
-        .rounded(px(8.))
-        .overflow_hidden()
-        .child(img(source).size_full().object_fit(ObjectFit::Contain));
-    Some(match open {
-        Some(path) => frame
+    Some(
+        div()
+            .id(("chat-img", id))
+            .w(px(w))
+            .h(px(h))
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .overflow_hidden()
             .cursor_pointer()
-            .on_click(move |_, _, _| crate::os::open_default(&path))
+            .on_click(move |_, window, cx| on_open(window, cx))
+            .child(img(source).size_full().object_fit(ObjectFit::Contain))
             .into_any_element(),
-        None => frame.into_any_element(),
-    })
+    )
 }

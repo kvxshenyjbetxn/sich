@@ -7,6 +7,7 @@ mod images;
 mod logic;
 mod render_rows;
 mod rows;
+mod viewer;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -16,23 +17,24 @@ use std::time::Duration;
 use gpui_kit::assets::IconName as Ic;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Size, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Focusable as _, FollowMode,
-    Image, InteractiveElement as _, IntoElement, ListAlignment, ListState, ObjectFit, PathPromptOptions, StyledImage as _,
+    Image, InteractiveElement as _, IntoElement, StatefulInteractiveElement as _, ListAlignment, ListState, ObjectFit, PathPromptOptions, StyledImage as _,
     Task, img, list,
    
     ParentElement as _, Render, Styled as _, Subscription, Transformation, WeakEntity, Window, div, percentage,
-    px, rgb,
+    FocusHandle, px, rgb, rgba,
 };
 use sich_proto::{AgentKind, AgentStatus, TermId};
 
 use crate::agent_badge::{BadgeKind, agent_icon_element, badge_color, badge_for};
 use crate::app_view::AppView;
 use crate::daemon_client::DaemonPool;
-use crate::chat::{ClaudeDefaults, DefaultsCache, Question, ToolDetail};
+use crate::chat::{ChatImage, ClaudeDefaults, DefaultsCache, Question, ToolDetail};
 use crate::paste_image;
 use crate::i18n::{Language, Tr, tr};
 use crate::settings;
@@ -40,7 +42,9 @@ use crate::spin::Spin;
 use crate::view::TerminalView;
 
 use feed::{Feed, FeedInput, Snapshot, Update};
+use images::file_dims;
 use render_rows::{RowEnv, render_row};
+use viewer::{ATTACHMENT_H, Viewer, attachment_chip_width};
 
 pub use logic::{
     ComposerAction, PaneMode, PermissionChoice, chat_available, composer_action, effective_mode, interrupt_bytes,
@@ -91,6 +95,9 @@ pub struct ChatPane {
     expand_all: bool,
     /// Files attached to the next message (paths are typed into the prompt on send).
     attachments: Vec<PathBuf>,
+    /// The open image viewer (lightbox) and the handle that keeps the keyboard while it is open.
+    viewer: Option<Viewer>,
+    viewer_focus: FocusHandle,
     /// The list follows the tail (the user has not scrolled up).
     following: bool,
     /// Dropped (and so cancelled) when the pane leaves chat mode.
@@ -150,6 +157,8 @@ impl ChatPane {
             show_all: HashSet::new(),
             expand_all: settings::get(cx).chat_expand_all,
             attachments: Vec::new(),
+            viewer: None,
+            viewer_focus: cx.focus_handle(),
             following: true,
             poller: None,
         };
@@ -757,31 +766,73 @@ impl ChatPane {
         card.child(actions).into_any_element()
     }
 
-    fn render_attachment(&self, ix: usize, path: &PathBuf, lang: Language, cx: &mut Context<Self>) -> AnyElement {
+    /// One chip above the composer. Images are big thumbnails that open the viewer (`image_pos` is
+    /// the place among the image attachments); other files get an icon and a name. A round x badge
+    /// shows on hover and removes the attachment.
+    fn render_attachment(
+        &self,
+        ix: usize,
+        path: &PathBuf,
+        image_pos: Option<usize>,
+        images: &[ChatImage],
+        lang: Language,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let palette = crate::theme::palette(settings::get(cx).theme);
-        let remove = Button::new(("chat-attachment-x", ix))
-            .ghost()
-            .xsmall()
-            .icon(Icon::new(Ic::Close).size(px(10.)))
-            .tooltip(tr(lang, Tr::ChatRemoveAttachment))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_attachment(ix, cx)));
-        let body = if is_image_path(path) {
-            div()
-                .size(px(48.))
-                .rounded(px(8.))
-                .overflow_hidden()
-                .bg(rgb(palette.bg))
-                .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
-                .into_any_element()
-        } else {
-            h_flex()
+        let group = format!("chat-att-{}-{ix}", self.term);
+        let badge = div()
+            .id(("chat-attachment-x", ix))
+            .absolute()
+            .top(px(4.))
+            .right(px(4.))
+            .size(px(18.))
+            .rounded_full()
+            .bg(rgba(0x000000b3))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .occlude()
+            .invisible()
+            .group_hover(group.clone(), |s| s.visible())
+            .tooltip({
+                let tip = tr(lang, Tr::ChatRemoveAttachment);
+                move |window, cx| Tooltip::new(tip).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                this.remove_attachment(ix, cx);
+            }))
+            .child(Icon::new(Ic::Close).size(px(10.)).text_color(rgb(0xffffff)));
+        let body = match image_pos {
+            Some(pos) => {
+                let images = images.to_vec();
+                div()
+                    .id(("chat-attachment-img", ix))
+                    .w(px(attachment_chip_width(file_dims(path))))
+                    .h(px(ATTACHMENT_H))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgb(palette.border))
+                    .overflow_hidden()
+                    .bg(rgb(palette.bg))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_viewer(images.clone(), pos, window, cx)
+                    }))
+                    .child(img(path.clone()).size_full().object_fit(ObjectFit::Cover))
+                    .into_any_element()
+            }
+            None => h_flex()
                 .h(px(48.))
                 .max_w(px(200.))
                 .px_2()
                 .gap_1p5()
                 .items_center()
                 .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(palette.border))
                 .bg(rgb(palette.bg))
                 .child(Icon::new(Ic::File).size(px(14.)).text_color(theme.muted_foreground))
                 .child(
@@ -792,14 +843,9 @@ impl ChatPane {
                         .text_color(theme.foreground)
                         .child(attachment_name(path)),
                 )
-                .into_any_element()
+                .into_any_element(),
         };
-        h_flex()
-            .items_start()
-            .gap_0p5()
-            .child(body)
-            .child(remove)
-            .into_any_element()
+        div().id(("chat-attachment", ix)).relative().group(group).child(body).child(badge).into_any_element()
     }
 
     fn render_composer(&self, working: bool, lang: Language, cx: &mut Context<Self>) -> AnyElement {
@@ -807,8 +853,22 @@ impl ChatPane {
         let term = self.term;
         let can_send = should_send(self.input.read(cx).value().as_ref(), !self.attachments.is_empty());
         let chips = (!self.attachments.is_empty()).then(|| {
-            let chips: Vec<AnyElement> =
-                self.attachments.iter().enumerate().map(|(i, p)| self.render_attachment(i, p, lang, cx)).collect();
+            // The viewer walks through the image attachments only.
+            let images: Vec<ChatImage> =
+                self.attachments.iter().filter(|p| is_image_path(p)).cloned().map(ChatImage::Path).collect();
+            let mut next_image = 0;
+            let chips: Vec<AnyElement> = self
+                .attachments
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let pos = is_image_path(p).then(|| {
+                        next_image += 1;
+                        next_image - 1
+                    });
+                    self.render_attachment(i, p, pos, &images, lang, cx)
+                })
+                .collect();
             h_flex().w_full().flex_wrap().gap_2().children(chips)
         });
         let weak = cx.weak_entity();
@@ -874,7 +934,7 @@ impl ChatPane {
 }
 
 impl Render for ChatPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let expand_all = settings::get(cx).chat_expand_all;
         if expand_all != self.expand_all {
             // The default state of every row flipped: forget the toggles and measure all rows again.
@@ -904,6 +964,7 @@ impl Render for ChatPane {
             None => self.render_permission_card(tool, detail, lang, cx),
         });
         let composer = self.render_composer(working, lang, cx);
+        let viewer = self.render_viewer(lang, window, cx);
         v_flex()
             .id(("chat-pane", self.term))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
@@ -928,5 +989,6 @@ impl Render for ChatPane {
                     .children(card)
                     .child(composer),
             )
+            .children(viewer)
     }
 }

@@ -116,18 +116,25 @@ pub fn render_row(
 /// Max width of an image inside a bubble or a tool result.
 const IMAGE_MAX_W: f32 = 240.;
 
-fn image_strip(images: &[ChatImage], ix: usize) -> Option<AnyElement> {
-    let thumbs: Vec<AnyElement> = images
+fn image_strip(images: &[ChatImage], ix: usize, env: &RowEnv) -> Option<AnyElement> {
+    let all: Vec<ChatImage> = images.iter().take(100).cloned().collect();
+    let thumbs: Vec<AnyElement> = all
         .iter()
-        .take(100)
         .enumerate()
-        .filter_map(|(j, image)| thumbnail(image, ix * 100 + j, IMAGE_MAX_W))
+        .filter_map(|(j, image)| {
+            let owner = env.owner.clone();
+            let all = all.clone();
+            thumbnail(image, ix * 100 + j, IMAGE_MAX_W, move |window, cx| {
+                let all = all.clone();
+                let _ = owner.update(cx, |pane, cx| pane.open_viewer(all, j, window, cx));
+            })
+        })
         .collect();
     (!thumbs.is_empty()).then(|| h_flex().w_full().flex_wrap().gap(px(6.)).children(thumbs).into_any_element())
 }
 
 fn user_row(m: &crate::chat::UserMsg, ix: usize, env: &RowEnv) -> AnyElement {
-    let chip = image_strip(&m.images, ix);
+    let chip = image_strip(&m.images, ix, env);
     let text = (!m.text.trim().is_empty()).then(|| {
         TextView::markdown(md_id("chat-md", &m.key), SharedString::from(user_markdown(&m.text))).selectable(true)
     });
@@ -417,7 +424,7 @@ fn result_block(result: &ToolResult, t: &ToolCall, ix: usize, env: &RowEnv) -> A
         .w_full()
         .gap(px(4.))
         .children(text_block)
-        .children(image_strip(&result.images, ix))
+        .children(image_strip(&result.images, ix, env))
         .children(toggle)
         .into_any_element()
 }
