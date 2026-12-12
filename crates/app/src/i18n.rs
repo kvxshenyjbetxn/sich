@@ -808,6 +808,8 @@ pub enum Tr {
     ChatCopied,
     ChatAsk,
     ChatAskTooltip,
+    ChatQueued,
+    ChatSending,
 }
 
 impl Tr {
@@ -1570,6 +1572,8 @@ impl Tr {
         Tr::ChatCopied,
         Tr::ChatAsk,
         Tr::ChatAskTooltip,
+        Tr::ChatQueued,
+        Tr::ChatSending,
     ];
 }
 
@@ -5269,6 +5273,16 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Uk => "Показано лише кінець розмови",
             Ru => "Показан только конец разговора",
             En => "Only the end of the conversation is shown",
+        },
+        Tr::ChatQueued => match lang {
+            Uk => "У черзі",
+            Ru => "В очереди",
+            En => "Queued",
+        },
+        Tr::ChatSending => match lang {
+            Uk => "Надсилається…",
+            Ru => "Отправляется…",
+            En => "Sending…",
         },
         Tr::ChatTodoEmpty => match lang {
             Uk => "Список порожній",

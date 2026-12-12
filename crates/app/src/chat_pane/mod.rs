@@ -7,6 +7,7 @@ mod clip;
 mod feed;
 mod images;
 mod logic;
+mod pending;
 mod render_rows;
 mod rows;
 mod viewer;
@@ -46,6 +47,7 @@ use crate::spin::Spin;
 use crate::view::TerminalView;
 
 use ask::AskPill;
+use pending::PendingMsg;
 use feed::{Feed, FeedInput, Snapshot, Update};
 use images::file_dims;
 use render_rows::{RowEnv, render_row};
@@ -148,6 +150,9 @@ pub struct ChatPane {
     press_in_body: bool,
     /// Window bounds of the message list, painted last frame (pill placement).
     body_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Messages sent from the chat that the transcript does not show yet.
+    pending: Vec<PendingMsg>,
+    next_pending_id: u64,
 }
 
 impl ChatPane {
@@ -214,6 +219,8 @@ impl ChatPane {
             ask: None,
             press_in_body: false,
             body_bounds: Rc::new(Cell::new(Bounds::default())),
+            pending: Vec::new(),
+            next_pending_id: 0,
         };
         pane.set_active(true, cx);
         pane
@@ -222,6 +229,9 @@ impl ChatPane {
     /// Called by the app on every status change of the terminal.
     pub fn set_agent(&mut self, agent: Option<AgentStatus>, cx: &mut Context<Self>) {
         if self.agent != agent {
+            if agent.is_none() {
+                self.pending.clear();
+            }
             self.agent = agent;
             cx.notify();
         }
@@ -301,6 +311,11 @@ impl ChatPane {
             }
         }
         self.snapshot = update.snapshot;
+        if let Some(snap) = &self.snapshot {
+            pending::resolve(&mut self.pending, &snap.transcript.items);
+        } else {
+            self.pending.clear();
+        }
         if self.list.item_count() != total {
             self.list.reset(total);
             self.list.set_follow_mode(FollowMode::Tail);
@@ -366,6 +381,15 @@ impl ChatPane {
         let message = compose_message(&self.attachments, &text);
         if !self.submit(&message, cx) {
             return;
+        }
+        if pending::should_track(&text, !self.attachments.is_empty()) {
+            self.next_pending_id += 1;
+            self.pending.push(PendingMsg {
+                id: self.next_pending_id,
+                text: text.trim().to_string(),
+                images: self.attachments.clone(),
+                sent_at_ms: pending::now_ms(),
+            });
         }
         self.input.update(cx, |input, cx| input.set_value("", window, cx));
         self.attachments.clear();
@@ -809,6 +833,65 @@ impl ChatPane {
             .into_any_element()
     }
 
+    /// Messages sent but not in the transcript yet: dimmed bubbles above the composer (outside
+    /// the list, so the tail-follow of the list is not disturbed).
+    fn render_pending(&self, lang: Language, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let palette = crate::theme::palette(settings::get(cx).theme);
+        let theme = cx.theme().clone();
+        let queued = pending::is_queued(self.agent.as_ref().map(|a| a.state));
+        let (icon, label) = if queued { (Ic::Clock, Tr::ChatQueued) } else { (Ic::LoaderCircle, Tr::ChatSending) };
+        let rows = self.pending.iter().map(|m| {
+            let files: Vec<String> = m.images.iter().map(|p| attachment_name(p)).collect();
+            div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .child(
+                    v_flex()
+                        .max_w(gpui_kit::relative(0.8))
+                        .min_w_0()
+                        .items_end()
+                        .gap(px(2.))
+                        .opacity(0.6)
+                        .child(
+                            v_flex()
+                                .max_h(px(96.))
+                                .overflow_hidden()
+                                .gap_1()
+                                .rounded(px(12.))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .bg(rgb(palette.hover))
+                                .text_size(px(13.))
+                                .text_color(theme.foreground)
+                                .children((!m.text.is_empty()).then(|| div().child(m.text.clone())))
+                                .children((!files.is_empty()).then(|| {
+                                    h_flex()
+                                        .gap_1()
+                                        .items_center()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(palette.muted))
+                                        .child(Icon::new(Ic::Paperclip).size(px(11.)))
+                                        .child(div().min_w_0().truncate().child(files.join(", ")))
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .text_size(px(11.))
+                                .text_color(rgb(palette.muted))
+                                .child(Icon::new(icon).size(px(11.)))
+                                .child(tr(lang, label)),
+                        ),
+                )
+        });
+        Some(v_flex().w_full().max_w(px(COLUMN_W)).px_2().pb_1().gap_1().children(rows).into_any_element())
+    }
+
     fn render_live_strip(&self, detail: Option<String>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let palette = crate::theme::palette(settings::get(cx).theme);
@@ -1235,6 +1318,7 @@ impl Render for ChatPane {
             self.list.remeasure_items(0..self.list.item_count());
         }
         let lang = settings::language(cx);
+        pending::expire(&mut self.pending, pending::now_ms());
         self.drop_stale_ask(window, cx);
         let theme = cx.theme().clone();
         let badge = self.agent.as_ref().and_then(badge_for);
@@ -1244,6 +1328,7 @@ impl Render for ChatPane {
         let waiting = kind == Some(BadgeKind::Waiting);
         let toolbar = self.render_toolbar(lang, cx);
         let body = self.render_body(lang, cx);
+        let queued_msgs = self.render_pending(lang, cx);
         let live = working.then(|| self.render_live_strip(detail.clone(), cx));
         let snap = self.snapshot.clone();
         let tool = snap.as_ref().and_then(|s| s.transcript.last_pending_tool()).map(|t| (t.name.as_str(), t.summary.as_str()));
@@ -1282,6 +1367,7 @@ impl Render for ChatPane {
                     .gap_1()
                     .px_3()
                     .pb_3()
+                    .children(queued_msgs)
                     .children(live)
                     .children(card)
                     .child(composer),

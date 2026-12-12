@@ -525,3 +525,162 @@ fn ask_user_question_malformed_falls_back_to_other() {
         assert!(matches!(only_tool(&t).detail, ToolDetail::Other { .. }));
     }
 }
+
+fn with(mut v: Value, key: &str, val: Value) -> Value {
+    v[key] = val;
+    v
+}
+
+fn queued(uuid: &str, prompt: Value, mode: Option<&str>, origin: Option<Value>) -> Value {
+    let mut att = json!({"type": "queued_command", "prompt": prompt, "source_uuid": "src"});
+    if let Some(m) = mode {
+        att["commandMode"] = json!(m);
+    }
+    if let Some(o) = origin {
+        att["origin"] = o;
+    }
+    json!({"type": "attachment", "uuid": uuid, "sessionId": "s1", "timestamp": "2026-01-01T00:00:02.000Z", "attachment": att})
+}
+
+fn only_system(t: &Transcript) -> &SystemMsg {
+    match &t.items[..] {
+        [ChatItem::System(m)] => m,
+        other => panic!("{other:?}"),
+    }
+}
+
+const TASK_XML: &str = "<task-notification>\n<task-id>abc</task-id>\n<status>completed</status>\n<summary>Build finished</summary>\n<result>All 12 tests passed</result>\n</task-notification>";
+
+#[test]
+fn task_notification_record_becomes_system_row() {
+    let rec = with(user("n1", json!(TASK_XML)), "origin", json!({"kind": "task-notification"}));
+    let t = build(&[rec]);
+    let m = only_system(&t);
+    assert_eq!(m.kind, SystemKind::TaskNotification);
+    assert_eq!(m.title, "Build finished (completed)");
+    assert_eq!(m.body, "All 12 tests passed");
+    assert_eq!(m.status.as_deref(), Some("completed"));
+    assert!(m.ts_ms.is_some());
+}
+
+#[test]
+fn task_notification_without_summary_or_result() {
+    let rec = with(
+        user("n1", json!("<task-notification><task-id>x</task-id><status>failed</status>boom</task-notification>")),
+        "origin",
+        json!({"kind": "task-notification"}),
+    );
+    let t = build(&[rec]);
+    let m = only_system(&t);
+    assert_eq!(m.title, "Фонова задача завершилась (failed)");
+    assert_eq!(m.body, "boom");
+    assert_eq!(status_ok(m.status.as_deref().unwrap()), Some(false));
+}
+
+#[test]
+fn peer_record_is_shown_despite_is_meta() {
+    let rec = with(
+        with(user("p1", json!("<msg>raw</msg>")), "isMeta", json!(true)),
+        "origin",
+        json!({"kind": "peer", "from": "sess-9", "name": "reviewer", "body": "please look at X"}),
+    );
+    let t = build(&[rec]);
+    let m = only_system(&t);
+    assert_eq!(m.kind, SystemKind::AgentMessage);
+    assert_eq!(m.title, "Повідомлення від reviewer");
+    assert_eq!(m.body, "please look at X");
+
+    // No name: falls back to `from`, and the content when there is no body.
+    let rec = with(
+        with(user("p2", json!("<msg>raw text</msg>")), "isMeta", json!(true)),
+        "origin",
+        json!({"kind": "peer", "from": "sess-9"}),
+    );
+    let t = build(&[rec]);
+    let m = only_system(&t);
+    assert_eq!((m.title.as_str(), m.body.as_str()), ("Повідомлення від sess-9", "raw text"));
+}
+
+#[test]
+fn meta_records_without_peer_origin_stay_hidden() {
+    let rec = with(user("m1", json!("hidden")), "isMeta", json!(true));
+    assert!(build(&[rec]).items.is_empty());
+    let rec = with(with(user("m2", json!("hidden")), "isMeta", json!(true)), "origin", json!({"kind": "human"}));
+    assert!(build(&[rec]).items.is_empty());
+}
+
+#[test]
+fn human_origin_and_missing_origin_stay_user_messages() {
+    let human = with(user("h1", json!("typed")), "origin", json!({"kind": "human", "promptSource": "typed"}));
+    let plain = user("h2", json!("older cli"));
+    let t = build(&[human, plain]);
+    assert!(matches!(&t.items[..], [ChatItem::User(a), ChatItem::User(b)] if a.text == "typed" && b.text == "older cli"));
+}
+
+#[test]
+fn unknown_origin_kind_is_other_system_row() {
+    let rec = with(user("o1", json!("  something odd ")), "origin", json!({"kind": "weird"}));
+    let t = build(&[rec]);
+    let m = only_system(&t);
+    assert_eq!((m.kind, m.body.as_str()), (SystemKind::Other, "something odd"));
+}
+
+#[test]
+fn tool_result_with_origin_still_attaches() {
+    let call = tool_use("a1", "t1", "Bash", json!({"command": "ls"}));
+    let res = with(tool_result("r1", "t1", json!("ok"), false), "origin", json!({"kind": "task-notification"}));
+    let t = build(&[call, res]);
+    assert_eq!(only_tool(&t).result.as_ref().map(|r| r.text.as_str()), Some("ok"));
+}
+
+#[test]
+fn human_queued_command_is_a_user_message() {
+    let t = build(&[queued("q1", json!("do it next"), Some("prompt"), Some(json!({"kind": "human"})))]);
+    match &t.items[..] {
+        [ChatItem::User(m)] => assert_eq!(m.text, "do it next"),
+        other => panic!("{other:?}"),
+    }
+    // No origin, no mode: still the user's.
+    let t = build(&[queued("q2", json!("legacy"), None, None)]);
+    assert!(matches!(&t.items[..], [ChatItem::User(m)] if m.text == "legacy"));
+}
+
+#[test]
+fn queued_prompt_as_content_blocks() {
+    let prompt = json!([{"type": "text", "text": "part one"}, {"type": "text", "text": "part two"}]);
+    let t = build(&[queued("q1", prompt, Some("prompt"), None)]);
+    assert!(matches!(&t.items[..], [ChatItem::User(m)] if m.text == "part one\npart two"));
+}
+
+#[test]
+fn task_notification_queued_command_is_a_system_row() {
+    let by_origin = queued("q1", json!(TASK_XML), Some("task-notification"), Some(json!({"kind": "task-notification", "producer": "bg"})));
+    let t = build(&[by_origin]);
+    assert_eq!(only_system(&t).title, "Build finished (completed)");
+    let by_mode = queued("q2", json!([{"type": "text", "text": TASK_XML}]), Some("task-notification"), None);
+    let t = build(&[by_mode]);
+    assert_eq!(only_system(&t).kind, SystemKind::TaskNotification);
+}
+
+#[test]
+fn malformed_queued_commands_fail_soft() {
+    let none = json!({"type": "attachment", "uuid": "a", "attachment": {"type": "queued_command"}});
+    let wrong_type = json!({"type": "attachment", "uuid": "b", "attachment": {"type": "hook_success", "prompt": "x"}});
+    let numeric = queued("c", json!(42), Some("prompt"), None);
+    let bad_origin = queued("d", json!("hi"), Some("prompt"), Some(json!("not an object")));
+    let unknown_mode = queued("e", json!("bash cmd"), Some("bash"), None);
+    let no_attachment = json!({"type": "attachment", "uuid": "f"});
+    let t = build(&[none, wrong_type, numeric, unknown_mode, no_attachment]);
+    assert!(t.items.is_empty());
+    // A non-object origin is treated as absent: a plain prompt.
+    let t = build(&[bad_origin]);
+    assert!(matches!(&t.items[..], [ChatItem::User(m)] if m.text == "hi"));
+}
+
+#[test]
+fn strip_tags_keeps_inner_text() {
+    assert_eq!(strip_tags("<a>one</a>\n\n\n<b-c>two</b-c> x < y <3"), "one\n\ntwo x < y <3");
+    assert_eq!(strip_tags("  plain  "), "plain");
+    assert_eq!(strip_tags(""), "");
+    assert_eq!(strip_tags("<>"), "<>");
+}

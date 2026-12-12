@@ -29,6 +29,8 @@ pub(crate) enum ChatItem {
     Thinking(ThinkingMsg),
     Tool(ToolCall),
     Notice(Notice),
+    /// A message the harness injected into the conversation (task notice, other agent).
+    System(SystemMsg),
 }
 
 impl ChatItem {
@@ -41,6 +43,7 @@ impl ChatItem {
             ChatItem::Thinking(m) => &m.key,
             ChatItem::Tool(m) => &m.key,
             ChatItem::Notice(m) => &m.key,
+            ChatItem::System(m) => &m.key,
         }
     }
 }
@@ -178,4 +181,36 @@ pub(crate) enum NoticeKind {
     Compacted,
     Error,
     HistoryTruncated,
+}
+
+/// A message that is in the conversation but was not typed by the user.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SystemMsg {
+    pub key: String,
+    pub kind: SystemKind,
+    /// One line.
+    pub title: String,
+    /// Readable text without markup tags; may be empty.
+    pub body: String,
+    /// Task status (`completed`, `failed`, `killed`, ...) of a task notification.
+    pub status: Option<String>,
+    pub ts_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SystemKind {
+    /// A background task or subagent finished.
+    TaskNotification,
+    /// A message from another agent session.
+    AgentMessage,
+    Other,
+}
+
+/// Whether a task status means success (`Some(true)`), failure (`Some(false)`) or is unknown.
+pub(crate) fn status_ok(status: &str) -> Option<bool> {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "completed" | "complete" | "done" | "success" | "succeeded" => Some(true),
+        "failed" | "error" | "killed" | "cancelled" | "canceled" | "stopped" | "timeout" => Some(false),
+        _ => None,
+    }
 }

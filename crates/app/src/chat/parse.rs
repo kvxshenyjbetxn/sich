@@ -95,10 +95,11 @@ impl Builder {
             return;
         }
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-        if !matches!(kind, "user" | "assistant" | "system") {
+        if !matches!(kind, "user" | "assistant" | "system" | "attachment") {
             return;
         }
-        if v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        // Meta records are harness chatter, except messages from other agents.
+        if v.get("isMeta").and_then(Value::as_bool) == Some(true) && origin_kind(v.get("origin")) != Some("peer") {
             return;
         }
         if self.transcript.session_id.is_none()
@@ -122,6 +123,7 @@ impl Builder {
         match kind {
             "user" => self.user(v, &base, ts),
             "assistant" => self.assistant(v, &base, ts),
+            "attachment" => self.attachment(v, &base, ts),
             _ => {
                 let is_error = v.get("level").and_then(Value::as_str) == Some("error");
                 let text = v.get("content").and_then(Value::as_str).map(str::trim).unwrap_or("");
@@ -138,35 +140,53 @@ impl Builder {
             return;
         }
         let Some(content) = v.get("message").and_then(|m| m.get("content")) else { return };
-        let mut texts: Vec<&str> = Vec::new();
-        let mut images: Vec<ChatImage> = Vec::new();
-        let mut results: Vec<&Value> = Vec::new();
-        match content {
-            Value::String(s) => texts.push(s),
-            Value::Array(blocks) => {
-                for block in blocks {
-                    match block {
-                        Value::String(s) => texts.push(s),
-                        Value::Object(_) => match block.get("type").and_then(Value::as_str) {
-                            Some("text") => {
-                                if let Some(t) = block.get("text").and_then(Value::as_str) {
-                                    texts.push(t);
-                                }
-                            }
-                            Some("image") => images.extend(parse_image_block(block)),
-                            Some("tool_result") => results.push(block),
-                            _ => {}
-                        },
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
+        let (texts, images, results) = collect_content(content);
         let patch = (results.len() == 1).then(|| v.get("toolUseResult")).flatten();
+        let results_empty = results.is_empty();
         for block in results {
             self.attach_result(block, patch);
         }
+        if let Some(kind) = origin_kind(v.get("origin")).filter(|k| *k != "human")
+            && results_empty
+        {
+            self.system(kind, v.get("origin"), &texts.join("\n"), base, ts);
+            return;
+        }
+        self.user_text(&texts, images, base, ts);
+    }
+
+    /// A queued prompt the agent absorbed mid-turn: the user's own, or a task notice.
+    fn attachment(&mut self, v: &Value, base: &str, ts: Option<u64>) {
+        let Some(att) = v.get("attachment") else { return };
+        if att.get("type").and_then(Value::as_str) != Some("queued_command") {
+            return;
+        }
+        let Some(prompt) = att.get("prompt") else { return };
+        let (texts, images, _) = collect_content(prompt);
+        let origin = att.get("origin");
+        let mode = att.get("commandMode").and_then(Value::as_str);
+        let injected = match (origin_kind(origin), mode) {
+            (Some("human"), _) | (None, None | Some("prompt")) => None,
+            (Some(kind), _) => Some(kind),
+            (None, Some("task-notification")) => Some("task-notification"),
+            (None, Some(_)) => return,
+        };
+        match injected {
+            None => self.user_text(&texts, images, base, ts),
+            Some(kind) => self.system(kind, origin, &texts.join("\n"), base, ts),
+        }
+    }
+
+    fn system(&mut self, kind: &str, origin: Option<&Value>, raw: &str, base: &str, ts: Option<u64>) {
+        let (kind, title, body, status) = system_content(kind, origin, raw);
+        if title.is_empty() && body.is_empty() {
+            return;
+        }
+        let key = self.unique_key(base);
+        self.push(ChatItem::System(SystemMsg { key, kind, title, body, status, ts_ms: ts }));
+    }
+
+    fn user_text(&mut self, texts: &[&str], mut images: Vec<ChatImage>, base: &str, ts: Option<u64>) {
         let cleaned = clean_user_text(&texts.join("\n"));
         if let Some(cmd) = cleaned.command {
             self.notice(&format!("{base}#cmd"), NoticeKind::SlashCommand, cmd);
@@ -285,6 +305,114 @@ impl Builder {
         self.tools.insert(id.to_owned(), self.transcript.items.len());
         self.push(ChatItem::Tool(ToolCall { key, name, summary, detail, result: None }));
     }
+}
+
+/// `origin.kind` of a record or attachment.
+fn origin_kind(origin: Option<&Value>) -> Option<&str> {
+    origin?.get("kind")?.as_str()
+}
+
+/// Text pieces, images and `tool_result` blocks of a message `content` (a string or blocks).
+fn collect_content(content: &Value) -> (Vec<&str>, Vec<ChatImage>, Vec<&Value>) {
+    let mut texts: Vec<&str> = Vec::new();
+    let mut images: Vec<ChatImage> = Vec::new();
+    let mut results: Vec<&Value> = Vec::new();
+    match content {
+        Value::String(s) => texts.push(s),
+        Value::Array(blocks) => {
+            for block in blocks {
+                match block {
+                    Value::String(s) => texts.push(s),
+                    Value::Object(_) => match block.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                texts.push(t);
+                            }
+                        }
+                        Some("image") => images.extend(parse_image_block(block)),
+                        Some("tool_result") => results.push(block),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    (texts, images, results)
+}
+
+const TASK_TITLE_FALLBACK: &str = "Фонова задача завершилась";
+const PEER_TITLE: &str = "Повідомлення від";
+const OTHER_TITLE: &str = "Системне повідомлення";
+
+/// Kind, title, body and task status of an injected (non-human) message.
+fn system_content(kind: &str, origin: Option<&Value>, raw: &str) -> (SystemKind, String, String, Option<String>) {
+    let tag = |t: &str| {
+        let mut copy = raw.to_owned();
+        take_tag(&mut copy, t).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+    };
+    match kind {
+        "task-notification" => {
+            let summary = tag("summary");
+            let status = tag("status");
+            let mut title = one_line(summary.as_deref().unwrap_or(TASK_TITLE_FALLBACK), SUMMARY_MAX);
+            if let Some(status) = &status {
+                title = format!("{title} ({})", one_line(status, 40));
+            }
+            let body = tag("result").unwrap_or_else(|| {
+                let mut rest = raw.to_owned();
+                for t in ["summary", "status", "task-id"] {
+                    take_tag(&mut rest, t);
+                }
+                strip_tags(&rest)
+            });
+            (SystemKind::TaskNotification, title, body, status)
+        }
+        "peer" => {
+            let field = |k: &str| {
+                origin.and_then(|o| o.get(k)).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            };
+            let who = field("name").or_else(|| field("from")).unwrap_or("агента");
+            let body = field("body").map(str::to_owned).unwrap_or_else(|| strip_tags(raw));
+            (SystemKind::AgentMessage, one_line(&format!("{PEER_TITLE} {who}"), SUMMARY_MAX), body, None)
+        }
+        _ => (SystemKind::Other, OTHER_TITLE.to_owned(), raw.trim().to_owned(), None),
+    }
+}
+
+/// Removes `<tag>` / `</tag>` markers (plain names only), keeps the text between them.
+pub(crate) fn strip_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let name = after.strip_prefix('/').unwrap_or(after);
+        let len = name.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')).count();
+        if len > 0 && name.as_bytes()[0].is_ascii_alphabetic() && name[len..].starts_with('>') {
+            out.push_str(&rest[..start]);
+            rest = &name[len + 1..];
+        } else {
+            out.push_str(&rest[..start + 1]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    let lines: Vec<&str> = out.lines().map(str::trim).collect();
+    let mut joined = String::new();
+    let mut blank = 0;
+    for line in lines {
+        if line.is_empty() {
+            blank += 1;
+            continue;
+        }
+        if !joined.is_empty() {
+            joined.push_str(if blank > 0 { "\n\n" } else { "\n" });
+        }
+        blank = 0;
+        joined.push_str(line);
+    }
+    joined
 }
 
 /// An `image` block with a base64 source. Anything else (url sources, bad base64, empty or

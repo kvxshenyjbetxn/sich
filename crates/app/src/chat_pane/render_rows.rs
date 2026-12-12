@@ -15,14 +15,15 @@ use gpui_kit::{
 use sich_proto::{AgentKind, AgentState};
 
 use crate::agent_badge::{agent_icon_element, sidebar_model};
-use crate::chat::{ChatImage, ChatItem, DiffKind, Notice, NoticeKind, ToolCall, ToolDetail, ToolResult};
+use crate::chat::{ChatImage, ChatItem, DiffKind, Notice, NoticeKind, SystemMsg, ToolCall, ToolDetail, ToolResult};
 use crate::fonts::UI_MONO;
 use crate::i18n::{Language, Tr, tr};
 use crate::spin::Spin;
 use crate::theme::Palette;
 
 use super::rows::{
-    DIFF_LINES, ToolStatus, clip_result, is_open, result_clip, todo_style, tool_icon, tool_status, user_markdown,
+    DIFF_LINES, ToolStatus, clip_result, is_open, result_clip, system_icon, todo_style, tool_icon, tool_status,
+    user_markdown,
 };
 use super::images::thumbnail;
 use super::{COLUMN_W, ChatPane, SPIN_PERIOD};
@@ -158,6 +159,7 @@ pub fn render_row(
             v_flex().w_full().gap(px(4.)).children(header).child(tool_card(t, ix, env)).into_any_element()
         }
         ChatItem::Notice(n) => notice_row(n, ix, env),
+        ChatItem::System(m) => system_row(m, ix, env),
     };
     div()
         .w_full()
@@ -511,6 +513,47 @@ fn result_block(result: &ToolResult, t: &ToolCall, ix: usize, env: &RowEnv) -> A
         .children(text_block)
         .children(image_strip(&result.images, ix, env))
         .children(toggle)
+        .into_any_element()
+}
+
+/// A compact muted row for a message the harness injected: icon and title on one line, the
+/// body folds away (like a thinking row).
+fn system_row(m: &SystemMsg, ix: usize, env: &RowEnv) -> AnyElement {
+    let muted = rgb(env.palette.muted);
+    let has_body = !m.body.trim().is_empty();
+    let open = has_body && is_open(env.expand_all, env.expanded.contains(&m.key));
+    let (key, owner) = (m.key.clone(), env.owner.clone());
+    let head = h_flex()
+        .id(("chat-system", ix))
+        .w_full()
+        .min_w_0()
+        .gap_1p5()
+        .items_center()
+        .text_size(px(12.))
+        .text_color(muted)
+        .when(has_body, |row| {
+            row.cursor_pointer().on_click(move |_, _, cx| {
+                let _ = owner.update(cx, |pane, cx| pane.toggle_expanded(&key, ix, cx));
+            })
+        })
+        .child(Icon::new(system_icon(m.kind, m.status.as_deref())).size(px(13.)).flex_shrink_0())
+        .child(div().flex_1().min_w_0().truncate().child(m.title.clone()))
+        .when(has_body, |row| {
+            row.child(Icon::new(if open { Ic::ChevronDown } else { Ic::ChevronRight }).size(px(12.)))
+        });
+    v_flex()
+        .w_full()
+        .gap(px(4.))
+        .child(head)
+        .when(open, |col| {
+            col.child(
+                div()
+                    .pl(px(19.))
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(sel("chat-system-text", &m.key, m.body.clone())),
+            )
+        })
         .into_any_element()
 }
 

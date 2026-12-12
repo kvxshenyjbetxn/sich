@@ -14,7 +14,7 @@ pub const RESULT_LINES: usize = 20;
 pub const DIFF_LINES: usize = 200;
 
 /// For every item: true when it is the first assistant/thinking/tool row of a turn (the turn
-/// starts after a user message or at the beginning). Notices never start a turn.
+/// starts after a user message or at the beginning). Notices and system rows never start a turn.
 pub fn turn_starts(items: &[ChatItem]) -> Vec<bool> {
     let mut fresh = true;
     items
@@ -25,7 +25,7 @@ pub fn turn_starts(items: &[ChatItem]) -> Vec<bool> {
                 false
             }
             ChatItem::Assistant(_) | ChatItem::Thinking(_) | ChatItem::Tool(_) => std::mem::take(&mut fresh),
-            ChatItem::Notice(_) => false,
+            ChatItem::Notice(_) | ChatItem::System(_) => false,
         })
         .collect()
 }
@@ -442,5 +442,48 @@ mod tests {
         // Session id appeared after a hint-only open of the same file: no reopen.
         let hinted = Some((Path::new("/a.jsonl"), None));
         assert_eq!(plan_reader(hinted, Some("a"), Some(p("/a.jsonl"))), ReaderPlan::Keep);
+    }
+}
+
+/// Icon of a system row.
+pub fn system_icon(kind: crate::chat::SystemKind, status: Option<&str>) -> Ic {
+    use crate::chat::{SystemKind, status_ok};
+    match kind {
+        SystemKind::AgentMessage => Ic::Bot,
+        SystemKind::TaskNotification => match status.and_then(status_ok) {
+            Some(false) => Ic::CircleX,
+            _ => Ic::CircleCheck,
+        },
+        SystemKind::Other => Ic::MessageSquare,
+    }
+}
+
+#[cfg(test)]
+mod system_tests {
+    use super::*;
+    use crate::chat::{SystemKind, SystemMsg};
+
+    #[test]
+    fn system_rows_never_start_a_turn_and_do_not_reset_it() {
+        let sys = ChatItem::System(SystemMsg {
+            key: "s".into(),
+            kind: SystemKind::Other,
+            title: "t".into(),
+            body: String::new(),
+            status: None,
+            ts_ms: None,
+        });
+        let items = vec![sys.clone(), ChatItem::Thinking(crate::chat::ThinkingMsg { key: "k".into(), text: "t".into() })];
+        assert_eq!(turn_starts(&items), vec![false, true]);
+    }
+
+    #[test]
+    fn system_icons_follow_kind_and_status() {
+        assert_eq!(system_icon(SystemKind::AgentMessage, None), Ic::Bot);
+        assert_eq!(system_icon(SystemKind::TaskNotification, Some("completed")), Ic::CircleCheck);
+        assert_eq!(system_icon(SystemKind::TaskNotification, Some("failed")), Ic::CircleX);
+        assert_eq!(system_icon(SystemKind::TaskNotification, Some("killed")), Ic::CircleX);
+        assert_eq!(system_icon(SystemKind::TaskNotification, None), Ic::CircleCheck);
+        assert_eq!(system_icon(SystemKind::Other, None), Ic::MessageSquare);
     }
 }

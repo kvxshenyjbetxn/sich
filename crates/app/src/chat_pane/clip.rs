@@ -112,7 +112,7 @@ pub fn copy_text(item: &ChatItem) -> Option<String> {
         ChatItem::User(m) => user_copy(&m.text),
         ChatItem::Assistant(m) => m.markdown.trim_end().to_string(),
         ChatItem::Tool(t) => tool_copy(t),
-        ChatItem::Thinking(_) | ChatItem::Notice(_) => return None,
+        ChatItem::Thinking(_) | ChatItem::Notice(_) | ChatItem::System(_) => return None,
     };
     (!text.trim().is_empty()).then_some(text)
 }
