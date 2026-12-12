@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::ImageFormat;
 use sich_proto::{AgentKind, AgentState, AgentStatus};
 
-use crate::chat::Question;
+use crate::chat::{ChatItem, NoticeKind, Question};
 use crate::paste_image::path_text;
 
 /// What a terminal pane shows.
@@ -179,6 +179,137 @@ pub fn current_model_choice(model_id: Option<&str>) -> Option<&'static str> {
 pub fn current_effort_choice(effort: Option<&str>) -> Option<&'static str> {
     let effort = effort?.trim().to_ascii_lowercase();
     EFFORT_CHOICES.iter().filter(|c| c.alias != "auto").find(|c| c.alias == effort).map(|c| c.alias)
+}
+
+fn non_blank(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
+}
+
+/// A readable model name from an id or alias: "claude-opus-5-5" gives "Opus 5.5",
+/// "claude-sonnet-5-5[1m]" gives "Sonnet 5.5 (1M)", "opusplan" gives "Opus Plan". "default" and
+/// blanks give `None`; unknown ids come back trimmed as they were.
+pub fn pretty_model(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // A trailing "[1m]" style context suffix.
+    let (base, suffix) = match lower.find('[') {
+        Some(i) if lower.ends_with(']') => {
+            let inner = lower[i + 1..lower.len() - 1].trim().to_ascii_uppercase();
+            (&lower[..i], if inner.is_empty() { String::new() } else { format!(" ({inner})") })
+        }
+        _ => (lower.as_str(), String::new()),
+    };
+    let base = base.trim();
+    match base {
+        "default" => return None,
+        "opusplan" => return Some(format!("Opus Plan{suffix}")),
+        "opus" | "sonnet" | "haiku" | "fable" => return Some(format!("{}{suffix}", capitalize(base))),
+        _ => {}
+    }
+    let Some(rest) = base.strip_prefix("claude-") else {
+        return Some(trimmed.to_string());
+    };
+    let mut parts: Vec<&str> = rest.split('-').filter(|p| !p.is_empty()).collect();
+    if parts.len() > 1 && parts.last().is_some_and(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_digit())) {
+        parts.pop();
+    }
+    let Some((family, version)) = parts.split_first() else {
+        return Some(trimmed.to_string());
+    };
+    let family_ok = family.bytes().all(|b| b.is_ascii_alphabetic());
+    if !family_ok || !version.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit())) {
+        return Some(trimmed.to_string());
+    }
+    let mut out = capitalize(family);
+    if !version.is_empty() {
+        out.push(' ');
+        out.push_str(&version.join("."));
+    }
+    out.push_str(&suffix);
+    Some(out)
+}
+
+/// The model the toolbar chip shows: the first non-blank of the hook model, the status line's
+/// display name (verbatim), its model id, the transcript's model and the user's settings alias.
+/// Ids and aliases are prettified.
+pub fn chip_model(
+    hook: Option<&str>,
+    ctx_name: Option<&str>,
+    ctx_id: Option<&str>,
+    transcript: Option<&str>,
+    settings: Option<&str>,
+) -> Option<String> {
+    if let Some(m) = non_blank(hook).and_then(pretty_model) {
+        return Some(m);
+    }
+    if let Some(name) = non_blank(ctx_name) {
+        return Some(name.to_string());
+    }
+    [ctx_id, transcript, settings].into_iter().find_map(|m| non_blank(m).and_then(pretty_model))
+}
+
+/// `Some(level)` (lowercase) when `s` is a real effort level.
+fn effort_level(s: Option<&str>) -> Option<String> {
+    let level = non_blank(s)?.to_ascii_lowercase();
+    EFFORT_CHOICES.iter().any(|c| c.alias == level && c.alias != "auto").then_some(level)
+}
+
+/// The effort the chip shows: the status line's level, else the last `/effort <level>` of the
+/// transcript, else the `effortLevel` of the user's settings. A transcript `/effort auto` means
+/// the saved level was cleared, so it gives `None` without consulting the settings. Other
+/// arguments (`status`, junk) are ignored.
+pub fn chip_effort(ctx: Option<&str>, transcript_cmd: Option<&str>, settings: Option<&str>) -> Option<String> {
+    if let Some(level) = effort_level(ctx) {
+        return Some(level);
+    }
+    if let Some(level) = effort_level(transcript_cmd) {
+        return Some(level);
+    }
+    if non_blank(transcript_cmd).is_some_and(|c| c.eq_ignore_ascii_case("auto")) {
+        return None;
+    }
+    effort_level(settings)
+}
+
+/// The text after `/<name> ` of a slash-command notice.
+fn command_arg<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let rest = text.trim().strip_prefix('/')?.strip_prefix(name)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(rest.trim())
+}
+
+fn slash_arg<'a>(item: &'a ChatItem, name: &str) -> Option<&'a str> {
+    match item {
+        ChatItem::Notice(n) if n.kind == NoticeKind::SlashCommand => command_arg(&n.text, name),
+        _ => None,
+    }
+}
+
+/// The first word (lowercase) after the last `/effort` command of the conversation.
+pub fn last_effort_command(items: &[ChatItem]) -> Option<String> {
+    items.iter().rev().find_map(|i| slash_arg(i, "effort")).and_then(|a| a.split_whitespace().next()).map(str::to_ascii_lowercase)
+}
+
+/// The alias of a `/model X` command that came after the last assistant reply (the new model is
+/// not in the transcript until Claude answers).
+pub fn last_model_command_after_reply(items: &[ChatItem]) -> Option<String> {
+    items
+        .iter()
+        .rev()
+        .take_while(|i| !matches!(i, ChatItem::Assistant(_)))
+        .find_map(|i| slash_arg(i, "model"))
+        .and_then(|a| a.split_whitespace().next())
+        .map(String::from)
 }
 
 /// A slash command typed mid-turn would be queued as a message or hit an open menu.
@@ -387,5 +518,77 @@ mod tests {
         assert_eq!(composer_action(true, true), Some(ComposerAction::Newline));
         assert_eq!(composer_action(false, false), None);
         assert_eq!(composer_action(false, true), None);
+    }
+
+    fn cmd(text: &str) -> ChatItem {
+        ChatItem::Notice(crate::chat::Notice { key: text.into(), kind: NoticeKind::SlashCommand, text: text.into() })
+    }
+
+    fn reply() -> ChatItem {
+        ChatItem::Assistant(crate::chat::AssistantMsg { key: "a".into(), markdown: String::new(), model: None, ts_ms: None })
+    }
+
+    #[test]
+    fn pretty_model_names() {
+        let p = |s: &str| pretty_model(s);
+        assert_eq!(p("claude-opus-5-5").as_deref(), Some("Opus 5.5"));
+        assert_eq!(p("Claude-Opus-5-5").as_deref(), Some("Opus 5.5"));
+        assert_eq!(p("claude-sonnet-5-5[1m]").as_deref(), Some("Sonnet 5.5 (1M)"));
+        assert_eq!(p("claude-haiku-4-5-20251001").as_deref(), Some("Haiku 4.5"));
+        assert_eq!(p("claude-fable-5-2").as_deref(), Some("Fable 5.2"));
+        assert_eq!(p("opus").as_deref(), Some("Opus"));
+        assert_eq!(p("OPUS").as_deref(), Some("Opus"));
+        assert_eq!(p("opusplan").as_deref(), Some("Opus Plan"));
+        assert_eq!(p("sonnet[1m]").as_deref(), Some("Sonnet (1M)"));
+        assert_eq!(p("default"), None);
+        assert_eq!(p("  "), None);
+        assert_eq!(p(""), None);
+        assert_eq!(p(" gpt-5 ").as_deref(), Some("gpt-5"));
+        assert_eq!(p("claude-").as_deref(), Some("claude-"));
+    }
+
+    #[test]
+    fn chip_model_precedence() {
+        let m = |a, b, c, d, e| chip_model(a, b, c, d, e);
+        assert_eq!(m(Some("claude-opus-5-5"), Some("Sonnet 5"), None, None, None).as_deref(), Some("Opus 5.5"));
+        assert_eq!(m(Some(" "), Some("Sonnet 5"), Some("claude-opus-5-5"), None, None).as_deref(), Some("Sonnet 5"));
+        assert_eq!(m(None, Some(""), Some("claude-opus-5-5"), Some("x"), None).as_deref(), Some("Opus 5.5"));
+        assert_eq!(m(None, None, Some(" "), Some("claude-haiku-4-5"), Some("opus")).as_deref(), Some("Haiku 4.5"));
+        assert_eq!(m(None, None, None, None, Some("opus[1m]")).as_deref(), Some("Opus (1M)"));
+        assert_eq!(m(None, None, None, None, Some("default")), None);
+        assert_eq!(m(None, None, None, None, None), None);
+    }
+
+    #[test]
+    fn chip_effort_precedence() {
+        assert_eq!(chip_effort(Some(" HIGH "), Some("low"), Some("max")).as_deref(), Some("high"));
+        assert_eq!(chip_effort(None, Some("Low"), Some("max")).as_deref(), Some("low"));
+        assert_eq!(chip_effort(Some(""), None, Some("max")).as_deref(), Some("max"));
+        assert_eq!(chip_effort(None, Some("status"), Some("medium")).as_deref(), Some("medium"));
+        assert_eq!(chip_effort(None, Some("junk"), None), None);
+        assert_eq!(chip_effort(None, None, Some("weird")), None);
+        // `/effort auto` cleared the saved level: settings must not resurrect it.
+        assert_eq!(chip_effort(None, Some("auto"), Some("max")), None);
+        // But the live status line still wins.
+        assert_eq!(chip_effort(Some("high"), Some("auto"), Some("max")).as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn effort_command_lookup() {
+        let items = vec![cmd("/effort low"), reply(), cmd("/effort  HIGH extra"), cmd("/model opus")];
+        assert_eq!(last_effort_command(&items).as_deref(), Some("high"));
+        assert_eq!(last_effort_command(&items[..1]).as_deref(), Some("low"));
+        assert_eq!(last_effort_command(&[cmd("/effortless x"), reply()]), None);
+        assert_eq!(last_effort_command(&[cmd("/effort")]), None);
+        assert_eq!(last_effort_command(&[]), None);
+    }
+
+    #[test]
+    fn model_command_only_after_reply() {
+        assert_eq!(last_model_command_after_reply(&[reply(), cmd("/model sonnet")]).as_deref(), Some("sonnet"));
+        assert_eq!(last_model_command_after_reply(&[cmd("/model sonnet"), reply()]), None);
+        assert_eq!(last_model_command_after_reply(&[cmd("/model opus"), cmd("/model haiku")]).as_deref(), Some("haiku"));
+        assert_eq!(last_model_command_after_reply(&[reply(), cmd("/effort low")]), None);
+        assert_eq!(last_model_command_after_reply(&[]), None);
     }
 }

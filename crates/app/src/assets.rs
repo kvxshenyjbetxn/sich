@@ -56,6 +56,8 @@ gpui_kit::assets::icon_assets!(ExtraIcons, [
     ListTodo,
     Wrench,
     CircleQuestionMark,
+    Paperclip,
+    Save,
 ]);
 
 /// Agent icons (single-color SVGs, tinted at render time): `(asset path, bytes)`.
@@ -109,6 +111,23 @@ mod tests {
             let svg = AppAssets.load(&format!("icons/{name}.svg")).unwrap().unwrap_or_else(|| panic!("{name}"));
             assert!(std::str::from_utf8(&svg).unwrap().contains("<svg"), "{name}");
         }
+    }
+
+    /// Every icon the app names must load (bundled by gpui-kit or registered above); a missing one
+    /// renders as an empty box.
+    #[test]
+    fn every_icon_used_in_the_app_is_embedded() {
+        use gpui_kit::assets::IconName as Ic;
+        let icons = [Ic::Archive, Ic::ArchiveRestore, Ic::ArrowDown, Ic::ArrowLeft, Ic::ArrowUp, Ic::BookMarked, Ic::Bot, Ic::Check, Ic::ChevronDown, Ic::ChevronRight, Ic::ChevronsUpDown, Ic::Circle, Ic::CircleAlert, Ic::CircleCheck, Ic::CircleDot, Ic::CircleQuestionMark, Ic::CircleSlash, Ic::CircleX, Ic::Clock, Ic::Close, Ic::Columns2, Ic::Copy, Ic::Cpu, Ic::Download, Ic::Ellipsis, Ic::ExternalLink, Ic::File, Ic::FileDiff, Ic::FilePen, Ic::FilePlus, Ic::FileText, Ic::Folder, Ic::FolderClosed, Ic::FolderOpen, Ic::FolderPlus, Ic::GitBranch, Ic::GitFork, Ic::GitMerge, Ic::GitPullRequest, Ic::GitPullRequestClosed, Ic::GitPullRequestDraft, Ic::Globe, Ic::House, Ic::Image, Ic::ImageOff, Ic::Layers, Ic::ListTodo, Ic::ListTree, Ic::LoaderCircle, Ic::MessageSquare, Ic::MessageSquarePlus, Ic::Milestone, Ic::Minus, Ic::Paperclip, Ic::Pencil, Ic::Play, Ic::Plus, Ic::RefreshCw, Ic::Reply, Ic::Rows2, Ic::Save, Ic::Search, Ic::Send, Ic::SquareTerminal, Ic::Terminal, Ic::TextWrap, Ic::Trash, Ic::Undo2, Ic::Wrench, Ic::PanelRight, Ic::Settings, Ic::Timer];
+        let mut missing = Vec::new();
+        for icon in icons {
+            let path = icon.path();
+            match AppAssets.load(&path) {
+                Ok(Some(svg)) if std::str::from_utf8(&svg).is_ok_and(|t| t.contains("<svg")) => {}
+                _ => missing.push(path),
+            }
+        }
+        assert!(missing.is_empty(), "not embedded: {missing:?}");
     }
 
     #[test]

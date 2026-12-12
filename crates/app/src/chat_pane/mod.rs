@@ -29,10 +29,10 @@ use gpui_kit::{
 };
 use sich_proto::{AgentKind, AgentStatus, TermId};
 
-use crate::agent_badge::{BadgeKind, agent_icon_element, badge_color, badge_for, sidebar_model};
+use crate::agent_badge::{BadgeKind, agent_icon_element, badge_color, badge_for};
 use crate::app_view::AppView;
 use crate::daemon_client::DaemonPool;
-use crate::chat::{Question, ToolDetail};
+use crate::chat::{ClaudeDefaults, DefaultsCache, Question, ToolDetail};
 use crate::paste_image;
 use crate::i18n::{Language, Tr, tr};
 use crate::settings;
@@ -47,9 +47,9 @@ pub use logic::{
     permission_keys, should_send,
 };
 use logic::{
-    EFFORT_CHOICES, MODEL_CHOICES, QuestionMode, add_attachments, attachment_name, compose_message,
-    current_effort_choice, current_model_choice, effort_command, is_image_path, model_command, option_key,
-    pickers_enabled, question_mode,
+    EFFORT_CHOICES, MODEL_CHOICES, QuestionMode, add_attachments, attachment_name, chip_effort, chip_model,
+    compose_message, current_effort_choice, current_model_choice, effort_command, is_image_path,
+    last_effort_command, last_model_command_after_reply, model_command, option_key, pickers_enabled, question_mode,
 };
 
 /// Width of the centered content column (messages and composer).
@@ -78,6 +78,8 @@ pub struct ChatPane {
     list: ListState,
     /// Latest conversation from the background poller.
     snapshot: Option<Arc<Snapshot>>,
+    /// The user's saved model/effort from Claude's settings, kept fresh by the poller.
+    defaults: ClaudeDefaults,
     /// Thinking blocks, tool cards and command outputs the user toggled away from their default
     /// state (by item key); the default is the `chat_expand_all` setting.
     expanded: HashSet<String>,
@@ -141,6 +143,7 @@ impl ChatPane {
             _input_sub: sub,
             list,
             snapshot: None,
+            defaults: ClaudeDefaults::default(),
             expanded: HashSet::new(),
             show_all: HashSet::new(),
             expand_all: settings::get(cx).chat_expand_all,
@@ -187,16 +190,33 @@ impl ChatPane {
         self.poller = Some(cx.spawn(async move |this, cx| {
             let claude_dir = crate::chat::claude_dir();
             let mut feed = Feed::resume(prev);
+            let mut defaults_cache = DefaultsCache::default();
             loop {
                 let Ok(input) = this.update(cx, |pane, cx| pane.feed_input(&claude_dir, cx)) else { break };
-                let (next, update) = cx
+                let dir = claude_dir.clone();
+                let (next, update, cache, defaults) = cx
                     .background_executor()
                     .spawn(async move {
                         let update = feed.step(&input);
-                        (feed, update)
+                        let mut cache = defaults_cache;
+                        let defaults = dir.as_deref().and_then(|d| cache.refresh(d));
+                        (feed, update, cache, defaults)
                     })
                     .await;
                 feed = next;
+                defaults_cache = cache;
+                if let Some(defaults) = defaults
+                    && this
+                        .update(cx, |pane, cx| {
+                            if pane.defaults != defaults {
+                                pane.defaults = defaults;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                {
+                    break;
+                }
                 if let Some(update) = update
                     && this.update(cx, |pane, cx| pane.apply(update, cx)).is_err()
                 {
@@ -415,16 +435,35 @@ impl ChatPane {
     /// the terminal; they are disabled while Claude works or waits.
     fn render_pickers(&self, lang: Language, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let enabled = pickers_enabled(self.agent.as_ref().map(|a| a.state));
-        let (ctx_model, effort) = self
+        let (ctx_name, ctx_id, ctx_effort) = self
             .app
             .upgrade()
-            .and_then(|app| app.read(cx).ctx_ui.view(self.term).map(|v| (v.model_id.clone(), v.effort.clone())))
+            .and_then(|app| {
+                app.read(cx).ctx_ui.view(self.term).map(|v| (v.model_name.clone(), v.model_id.clone(), v.effort.clone()))
+            })
             .unwrap_or_default();
         let hook_model = self.agent.as_ref().and_then(|a| a.model.clone());
-        let transcript_model = self.snapshot.as_ref().and_then(|s| s.transcript.model.clone());
-        let model_id = hook_model.clone().or(ctx_model.clone()).or(transcript_model);
-        let current_model = current_model_choice(model_id.as_deref());
-        let model_label = sidebar_model(hook_model.as_deref(), ctx_model.as_deref());
+        let items: &[crate::chat::ChatItem] = self.snapshot.as_ref().map_or(&[], |s| &s.transcript.items);
+        // A `/model` typed after the last reply is not in the transcript yet.
+        let transcript_model = last_model_command_after_reply(items)
+            .or_else(|| self.snapshot.as_ref().and_then(|s| s.transcript.model.clone()));
+        let model_text = chip_model(
+            hook_model.as_deref(),
+            ctx_name.as_deref(),
+            ctx_id.as_deref(),
+            transcript_model.as_deref(),
+            self.defaults.model.as_deref(),
+        );
+        let effort = chip_effort(
+            ctx_effort.as_deref(),
+            last_effort_command(items).as_deref(),
+            self.defaults.effort_level.as_deref(),
+        );
+        let raw_model = [hook_model.as_deref(), ctx_id.as_deref(), transcript_model.as_deref(), self.defaults.model.as_deref()]
+            .into_iter()
+            .flatten()
+            .find(|m| !m.trim().is_empty());
+        let current_model = current_model_choice(raw_model).or_else(|| current_model_choice(model_text.as_deref()));
         let model_items = MODEL_CHOICES
             .iter()
             .map(|c| PickerItem {
@@ -444,18 +483,12 @@ impl ChatPane {
                 separator_before: c.alias == "auto",
             })
             .collect();
-        let (model_text, model_known) = match model_label {
-            Some(label) => (label, true),
-            None => (tr(lang, Tr::ChatModelLabel).to_string(), false),
-        };
-        let (effort_text, effort_known) = match effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
-            Some(e) => (e.to_string(), true),
-            None => (tr(lang, Tr::ChatEffortLabel).to_string(), false),
-        };
+        let model_text = model_text.unwrap_or_else(|| tr(lang, Tr::ChatModelDefault).to_string());
+        let effort_text = effort.unwrap_or_else(|| tr(lang, Tr::ChatEffortAuto).to_string());
         let tip = |normal: Tr| if enabled { tr(lang, normal) } else { tr(lang, Tr::ChatPickersBusy) };
         vec![
-            self.picker_button(("chat-model", self.term), model_text, model_known, tip(Tr::ChatModelTip), enabled, model_items, cx),
-            self.picker_button(("chat-effort", self.term), effort_text, effort_known, tip(Tr::ChatEffortTip), enabled, effort_items, cx),
+            self.picker_button(("chat-model", self.term), model_text, tip(Tr::ChatModelTip), enabled, model_items, cx),
+            self.picker_button(("chat-effort", self.term), effort_text, tip(Tr::ChatEffortTip), enabled, effort_items, cx),
         ]
     }
 
@@ -464,14 +497,12 @@ impl ChatPane {
         &self,
         id: (&'static str, TermId),
         label: String,
-        known: bool,
         tooltip: &'static str,
         enabled: bool,
         items: Vec<PickerItem>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let palette = crate::theme::palette(settings::get(cx).theme);
-        let color = if known { cx.theme().foreground } else { rgb(palette.muted).into() };
+        let color = cx.theme().foreground;
         let button = Button::new(id)
             .ghost()
             .xsmall()

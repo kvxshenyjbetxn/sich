@@ -307,7 +307,7 @@ mod tests {
         // Icons used directly by the chat pane renderers.
         icons.extend([
             Ic::ChevronDown, Ic::ChevronRight, Ic::LoaderCircle, Ic::Check, Ic::CircleX, Ic::ArrowUp,
-            Ic::ArrowDown, Ic::SquareTerminal,
+            Ic::ArrowDown, Ic::SquareTerminal, Ic::Paperclip, Ic::Close, Ic::File,
         ]);
         for icon in icons {
             let path = icon.path();
