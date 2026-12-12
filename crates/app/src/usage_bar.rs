@@ -132,6 +132,16 @@ pub(crate) fn claude_status_text(cx: &App) -> Option<Tr> {
     cx.try_global::<ClaudeStatusText>().and_then(|text| text.0)
 }
 
+// The first poll loads defaults. Only subsequent option changes or a manual recheck
+// authorize an isolated instance to edit Claude's global statusLine.
+fn can_reconcile(isolated: bool, previous: Option<Options>, next: Options, force: bool) -> bool {
+    !isolated || force || previous.is_some_and(|options| options != next)
+}
+
+fn retry_due(failed: bool, elapsed: Duration) -> bool {
+    failed && elapsed >= Duration::from_secs(60)
+}
+
 /// Whether the Claude statusLine must be reconciled now.
 fn should_reconcile(options_changed: bool, settings_changed: bool, shell_changed: bool, force: bool) -> bool {
     options_changed || settings_changed || shell_changed || force
@@ -162,6 +172,7 @@ pub(crate) fn statusline_status(
 struct ClaudeWatch {
     /// Last seen force-recheck request counter.
     forced: u64,
+    last_attempt: Instant,
     /// Last detected shell (outer `None`: not detected yet).
     shell: Option<Option<bool>>,
     path: Option<PathBuf>,
@@ -179,6 +190,7 @@ impl ClaudeWatch {
     fn new() -> Self {
         let can_install = std::env::var_os("SICH_NO_HOOK_INSTALL").is_none();
         Self {
+            last_attempt: Instant::now(),
             forced: 0,
             shell: None,
             path: usage::config_file(SNAPSHOT_FILE),
@@ -194,20 +206,24 @@ impl ClaudeWatch {
     }
 
     fn check(&mut self, options: Options, force_generation: u64) -> ClaudeUsage {
-        let changed = self.options != Some(options);
-        self.options = Some(options);
+        let previous = self.options.replace(options);
+        let changed = previous != Some(options);
         let force = force_generation != self.forced;
         self.forced = force_generation;
         let shell = statusline::git_bash_detected();
         let shell_changed = self.shell.is_some_and(|last| last != shell);
         self.shell = Some(shell);
-        if !options.enabled && !changed && !force {
+        let retry = retry_due(self.update.failed, self.last_attempt.elapsed());
+        if !options.enabled && !changed && !force && !retry {
             return self.update;
         }
-        if let (Some(config), Some(exe), Some(path)) = (&self.config, &self.exe, &self.path) {
+        if can_reconcile(crate::agent_hooks::isolated_here(), previous, options, force)
+            && let (Some(config), Some(exe), Some(path)) = (&self.config, &self.exe, &self.path)
+        {
             let config_path = config.join("settings.json");
             let modified = mtime(&config_path);
-            if should_reconcile(changed, modified != self.config_mtime, shell_changed, force) {
+            if retry || should_reconcile(changed, modified != self.config_mtime, shell_changed, force) {
+                self.last_attempt = Instant::now();
                 self.update.git_bash = shell;
                 if changed || force || self.version.is_none() {
                     self.version = claude_install::probe_claude_version();
@@ -474,7 +490,7 @@ enum Tone {
 }
 
 // An old reading keeps its color: usage only grows while an agent runs, and a
-// passed reset already clears the percentage. Staleness is shown in details.
+// passed reset restarts usage at zero. Staleness is shown in details.
 fn tone(used: Option<u8>) -> Tone {
     match used {
         Some(90..) => Tone::Danger,
@@ -485,9 +501,11 @@ fn tone(used: Option<u8>) -> Tone {
 }
 
 fn current(limit: Option<Limit>, now: i64) -> Option<u8> {
-    limit
-        .filter(|limit| limit.resets_at.is_none_or(|at| now < at))
-        .map(|limit| limit.used_percent.round().clamp(0., 100.) as u8)
+    let limit = limit?;
+    if limit.resets_at.is_some_and(|at| at <= now) {
+        return Some(0);
+    }
+    Some(limit.used_percent.round().clamp(0., 100.) as u8)
 }
 
 #[derive(Clone, Copy)]
@@ -568,11 +586,11 @@ impl Chip {
         Some(i18n::usage_countdown(lang, at.saturating_sub(self.now) / 60))
     }
 
-    fn missing(&self, period: Period) -> Tr {
+    fn reset_note(&self, period: Period) -> Option<Tr> {
         if self.resets[period as usize].is_some_and(|at| at <= self.now) {
-            Tr::UsageResetPassed
+            Some(Tr::UsageResetPassed)
         } else {
-            Tr::UsageNoReading
+            self.percentages[period as usize].is_none().then_some(Tr::UsageNoReading)
         }
     }
 
@@ -666,7 +684,7 @@ impl Chip {
                 ),
             )
             .children(
-                reset.or_else(|| used.is_none().then(|| tr(lang, self.missing(period)).into()))
+                reset.or_else(|| self.reset_note(period).map(|key| tr(lang, key).into()))
                     .map(|label| div().text_color(theme.muted_foreground).child(label)),
             )
     }
@@ -712,10 +730,14 @@ mod tests {
         assert_eq!(active.reset_at(Period::Week), None);
 
         let passed = Chip::new(Some(nearly_full), None, 200);
-        assert_eq!(passed.percentages, [None, None]);
+        assert_eq!(passed.percentages, [Some(0), None]);
+        assert_eq!(tone(passed.percentages[0]), Tone::Good);
+        let mut both = nearly_full;
+        both.windows.weekly = both.windows.five_hour;
+        assert_eq!(Chip::new(Some(both), None, 201).percentages, [Some(0), Some(0)]);
         assert_eq!(passed.reset_at(Period::FiveHour), None);
-        assert_eq!(tr(Language::En, passed.missing(Period::FiveHour)), "Waiting for a new reading after reset");
-        assert_eq!(tr(Language::En, passed.missing(Period::Week)), "No usage data");
+        assert_eq!(tr(Language::En, passed.reset_note(Period::FiveHour).unwrap()), "Waiting for a new reading after reset");
+        assert_eq!(tr(Language::En, passed.reset_note(Period::Week).unwrap()), "No usage data");
         let unavailable = Chip::new(Some(nearly_full), Some(Tr::UsageCodexFailed), 100);
         assert_eq!(unavailable.percentages, [None, None]);
         assert_eq!(unavailable.reset_at(Period::FiveHour), None);
@@ -770,6 +792,23 @@ mod tests {
     }
 
     #[test]
+    fn isolated_statusline_requires_a_user_action() {
+        let options = Options { enabled: true, wrap: false };
+        assert!(!can_reconcile(true, None, options, false));
+        assert!(!can_reconcile(true, Some(options), options, false));
+        assert!(can_reconcile(true, Some(options), options, true));
+        assert!(can_reconcile(true, Some(options), Options { wrap: true, ..options }, false));
+        assert!(can_reconcile(false, None, options, false));
+    }
+
+    #[test]
+    fn retry_only_after_a_minute_of_failure() {
+        assert!(!retry_due(true, Duration::from_secs(59)));
+        assert!(retry_due(true, Duration::from_secs(60)));
+        assert!(!retry_due(false, Duration::from_secs(60)));
+    }
+
+    #[test]
     fn reconcile_runs_on_any_trigger_only() {
         assert!(!should_reconcile(false, false, false, false));
         assert!(should_reconcile(true, false, false, false));
@@ -797,6 +836,7 @@ mod tests {
     fn force_request_is_seen_once_and_shell_change_is_tracked() {
         // No paths: nothing on disk is touched.
         let mut watch = ClaudeWatch {
+            last_attempt: Instant::now(),
             forced: 0,
             shell: None,
             path: None,

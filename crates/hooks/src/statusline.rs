@@ -53,6 +53,15 @@ pub fn read_snapshot(path: &Path) -> Option<Snapshot> {
     serde_json::from_slice(&bytes).ok()
 }
 
+fn merge(prev: Option<&Snapshot>, mut new: Snapshot, now: i64) -> Snapshot {
+    if let Some(prev) = prev {
+        let live = |window: &Window| window.resets_at.is_some_and(|at| at > now);
+        new.windows.five_hour = new.windows.five_hour.or(prev.windows.five_hour.filter(live));
+        new.windows.weekly = new.windows.weekly.or(prev.windows.weekly.filter(live));
+    }
+    new
+}
+
 fn record(path: &Path, input: &[u8], now: i64) -> anyhow::Result<bool> {
     let Some(next) = extract(input, now) else { return Ok(false) };
     let dir = path.parent().ok_or_else(|| anyhow::anyhow!("missing usage directory"))?;
@@ -62,7 +71,9 @@ fn record(path: &Path, input: &[u8], now: i64) -> anyhow::Result<bool> {
     if lock.try_lock().is_err() {
         return Ok(false);
     }
-    if read_snapshot(path).is_some_and(|previous| {
+    let previous = read_snapshot(path);
+    let next = merge(previous.as_ref(), next, now);
+    if previous.is_some_and(|previous| {
         previous.windows == next.windows
             && previous.session_id == next.session_id
             && (0..WRITE_INTERVAL_SECS).contains(&now.saturating_sub(previous.recorded_at))
@@ -266,6 +277,22 @@ mod tests {
     }
 
     #[test]
+    fn partial_payload_keeps_only_live_missing_windows() {
+        let prev = extract(VALID, 10).unwrap();
+        let weekly = extract(br#"{"rate_limits":{"seven_day":{"used_percentage":31}}}"#, 20).unwrap();
+        let merged = merge(Some(&prev), weekly.clone(), 20);
+        assert_eq!(merged.windows.five_hour, prev.windows.five_hour);
+        assert_eq!(merged.windows.weekly, weekly.windows.weekly);
+        assert_eq!(merged.session_id, None);
+        assert_eq!(merged.recorded_at, 20);
+        assert_eq!(merge(Some(&prev), weekly.clone(), 1000), weekly);
+        let five = extract(br#"{"rate_limits":{"five_hour":{"used_percentage":1}}}"#, 30).unwrap();
+        assert_eq!(merge(Some(&prev), five.clone(), 30).windows.weekly, prev.windows.weekly);
+        assert_eq!(merge(Some(&weekly), five.clone(), 30), five);
+        assert_eq!(merge(Some(&prev), five.clone(), 2001), five);
+    }
+
+    #[test]
     fn publishes_atomically_and_throttles_only_identical_readings() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join(SNAPSHOT_FILE);
@@ -276,6 +303,7 @@ mod tests {
         assert_eq!(read_snapshot(&path).unwrap().recorded_at, 10);
         assert!(record(&path, VALID, 25).unwrap());
         assert!(record(&path, br#"{"rate_limits":{"seven_day":{"used_percentage":31}}}"#, 26).unwrap());
+        assert_eq!(read_snapshot(&path).unwrap().windows.five_hour, extract(VALID, 10).unwrap().windows.five_hour);
         let fractional = br#"{"rate_limits":{"seven_day":{"used_percentage":31.1}}}"#;
         assert!(record(&path, fractional, 27).unwrap());
         assert_eq!(read_snapshot(&path).unwrap().windows.weekly.unwrap().used_percent, 31.1);

@@ -46,8 +46,14 @@ fn set_state(s: HooksState, cx: &mut App) {
 }
 
 /// Whether the app may install hooks on its own at startup.
-pub fn auto_install_allowed(enabled: bool, no_install_env: bool, debug_build: bool, dev_hooks_env: bool) -> bool {
-    enabled && !no_install_env && (!debug_build || dev_hooks_env)
+pub fn auto_install_allowed(
+    enabled: bool,
+    no_install_env: bool,
+    debug_build: bool,
+    dev_hooks_env: bool,
+    isolated: bool,
+) -> bool {
+    enabled && !isolated && !no_install_env && (!debug_build || dev_hooks_env)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -58,8 +64,18 @@ fn dev_hooks_env() -> bool {
     std::env::var(ENV_DEV_HOOKS).is_ok_and(|v| v == "1")
 }
 
+pub(crate) fn isolated_here() -> bool {
+    env_flag("SICH_CONFIG_DIR") || env_flag("SICH_DATA_DIR")
+}
+
 pub(crate) fn auto_install_here(enabled: bool) -> bool {
-    auto_install_allowed(enabled, env_flag(ENV_NO_INSTALL), cfg!(debug_assertions), dev_hooks_env())
+    auto_install_allowed(
+        enabled,
+        env_flag(ENV_NO_INSTALL),
+        cfg!(debug_assertions),
+        dev_hooks_env(),
+        isolated_here(),
+    )
 }
 
 /// Status after an install (`enable`) or uninstall attempt.
@@ -182,17 +198,24 @@ mod tests {
 
     #[test]
     fn auto_install_gating() {
-        // (enabled, no_install_env, debug_build, dev_hooks_env) -> allowed
-        assert!(auto_install_allowed(true, false, false, false));
-        assert!(!auto_install_allowed(false, false, false, false));
-        assert!(!auto_install_allowed(true, true, false, false));
+        // (enabled, no_install_env, debug_build, dev_hooks_env, isolated) -> allowed
+        assert!(auto_install_allowed(true, false, false, false, false));
+        assert!(!auto_install_allowed(false, false, false, false, false));
+        assert!(!auto_install_allowed(true, true, false, false, false));
         // Debug builds only with the explicit opt-in.
-        assert!(!auto_install_allowed(true, false, true, false));
-        assert!(auto_install_allowed(true, false, true, true));
+        assert!(!auto_install_allowed(true, false, true, false, false));
+        assert!(auto_install_allowed(true, false, true, true, false));
         // The kill switch beats everything.
-        assert!(!auto_install_allowed(true, true, true, true));
-        assert!(!auto_install_allowed(true, true, false, true));
-        assert!(!auto_install_allowed(false, false, true, true));
+        assert!(!auto_install_allowed(true, true, true, true, false));
+        assert!(!auto_install_allowed(true, true, false, true, false));
+        assert!(!auto_install_allowed(false, false, true, true, false));
+        for debug in [false, true] {
+            for dev_hooks in [false, true] {
+                assert!(!auto_install_allowed(true, false, debug, dev_hooks, true));
+                assert!(!auto_install_allowed(true, true, debug, dev_hooks, true));
+                assert!(!auto_install_allowed(false, false, debug, dev_hooks, true));
+            }
+        }
     }
 
     #[test]
