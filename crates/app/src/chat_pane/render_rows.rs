@@ -30,6 +30,7 @@ use super::{COLUMN_W, ChatPane, SPIN_PERIOD};
 
 /// Everything a row needs besides the item itself.
 pub struct RowEnv<'a> {
+    pub markdown: &'a dyn Fn(&str, &str) -> SharedString,
     pub theme: &'a Theme,
     pub palette: Palette,
     pub lang: Language,
@@ -91,6 +92,15 @@ fn copy_button(group: &SharedString, ix: usize, key: &str, top: f32, right: f32,
         .into_any_element()
 }
 
+fn message_markdown(key: &str, source: &str, env: &RowEnv) -> TextView {
+    let owner = env.owner.clone();
+    TextView::markdown(md_id("chat-md", key), (env.markdown)(key, source))
+        .selectable(true)
+        .on_link_click(move |href, event, window, cx| {
+            let _ = owner.update(cx, |pane, cx| pane.open_link(href, event, window, cx));
+        })
+}
+
 /// The markdown of an assistant message. Every fenced code block gets a copy icon and a clickable
 /// language label in its top-right corner (gpui-component's `code_block_actions` hook, which
 /// replaces its own static label).
@@ -101,8 +111,7 @@ fn assistant_markdown(m: &crate::chat::AssistantMsg, env: &RowEnv) -> TextView {
     let label_color = env.theme.muted_foreground;
     let copy_label = tr(env.lang, Tr::ChatCopy);
     let copied_label = tr(env.lang, Tr::ChatCopied);
-    TextView::markdown(md_id("chat-md", &m.key), SharedString::from(m.markdown.clone()))
-        .selectable(true)
+    message_markdown(&m.key, &m.markdown, env)
         .code_block_actions(move |block, _, _| {
             let code = code_copy_text(block.code().as_ref());
             let id = code_copy_id(&row_key, &code);
@@ -243,7 +252,7 @@ fn user_row(m: &crate::chat::UserMsg, ix: usize, env: &RowEnv) -> AnyElement {
     let chip = image_strip(&m.images, ix, env);
     let prompt = super::logic::strip_paste_markers(&m.text);
     let text = (!prompt.trim().is_empty()).then(|| {
-        TextView::markdown(md_id("chat-md", &m.key), SharedString::from(user_markdown(&prompt))).selectable(true)
+        message_markdown(&m.key, &user_markdown(&prompt), env)
     });
     let group = group_name(ix, &m.key);
     div()

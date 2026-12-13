@@ -9,9 +9,8 @@ use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Div, EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyDownEvent, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
     Pixels, Point as PxPoint, Render, ScrollDelta, ScrollEvent, Styled, Subscription, UTF16Selection, Window,
-    DismissEvent, Entity, EventEmitter, anchored, deferred, div, px, Hsla,
+    EventEmitter, div, px, Hsla,
 };
-use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::ActiveTheme as _;
 use sich_term::alacritty_terminal::index::{Column, Line, Point, Side};
 use sich_term::alacritty_terminal::selection::SelectionType;
@@ -25,6 +24,7 @@ use sich_term::{
 use crate::colors;
 use crate::element::{SharedCaret, SharedGeometry, TerminalElement};
 use crate::input::{Route, route_keystroke};
+use crate::link_menu::LinkMenu;
 use crate::links::{Link, LinkTarget};
 use crate::path_links::{self, PathKind, ResolveCache};
 use crate::paste_image;
@@ -45,13 +45,6 @@ pub enum TerminalEvent {
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
-
-/// The popup menu of a Ctrl+clicked path.
-struct LinkMenu {
-    menu: Entity<PopupMenu>,
-    position: PxPoint<Pixels>,
-    _dismiss: Subscription,
-}
 
 pub struct TerminalView {
     session: TermSession,
@@ -332,51 +325,12 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::i18n::Tr;
-        let lang = crate::settings::language(cx);
-        let can_edit = kind == PathKind::File && path_links::editor_can_open(&path);
-        let this = cx.entity().downgrade();
-        let menu = PopupMenu::build(window, cx, move |mut menu, _, _| {
-            let tr = |key| crate::i18n::tr(lang, key);
-            match kind {
-                PathKind::File => {
-                    if can_edit {
-                        let (this, p) = (this.clone(), path.clone());
-                        menu = menu.item(PopupMenuItem::new(tr(Tr::OpenInSich)).on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::OpenFile(p.clone())));
-                        }));
-                    }
-                    let p = path.clone();
-                    menu = menu.item(PopupMenuItem::new(tr(Tr::OpenWithDefaultApp)).on_click(move |_, _, _| {
-                        crate::os::open_default(&p);
-                    }));
-                    let p = path.clone();
-                    menu = menu.item(PopupMenuItem::new(tr(Tr::ShowInExplorer)).on_click(move |_, _, _| {
-                        crate::os::reveal_in_file_manager(&p);
-                    }));
-                }
-                PathKind::Dir => {
-                    let p = path.clone();
-                    menu = menu.item(PopupMenuItem::new(tr(Tr::OpenInExplorer)).on_click(move |_, _, _| {
-                        crate::os::open_in_explorer(&p);
-                    }));
-                }
-            }
-            let text = path.display().to_string();
-            menu.separator().item(PopupMenuItem::new(tr(Tr::CopyPath)).on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-            }))
-        });
-        window.focus(&menu.focus_handle(cx), cx);
-        let dismiss = cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, window, cx| {
-            this.link_menu = None;
-            // Give focus back unless an action already moved it elsewhere.
-            if menu.focus_handle(cx).contains_focused(window, cx) || window.focused(cx).is_none() {
-                window.focus(&this.focus, cx);
-            }
-            cx.notify();
-        });
-        self.link_menu = Some(LinkMenu { menu, position, _dismiss: dismiss });
+        let this = cx.weak_entity();
+        self.link_menu = Some(LinkMenu::open(path, kind, position, self.focus.clone(),
+            move |p, _, cx| {
+                let _ = this.update(cx, |_, cx| cx.emit(TerminalEvent::OpenFile(p)));
+            },
+            |this| this.link_menu = None, window, cx));
         cx.notify();
     }
 
@@ -795,23 +749,7 @@ impl Render for TerminalView {
             ));
 
         if let Some(m) = &self.link_menu {
-            root = root.child(
-                deferred(
-                    anchored().child(
-                        div()
-                            .w(window.bounds().size.width)
-                            .h(window.bounds().size.height)
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                anchored()
-                                    .position(m.position)
-                                    .snap_to_window_with_margin(px(8.))
-                                    .child(m.menu.clone()),
-                            ),
-                    ),
-                )
-                .with_priority(gpui_kit::base::POPUP_PRIORITY),
-            );
+            root = root.child(m.overlay(window));
         }
 
         if let Some(code) = session.exited() {

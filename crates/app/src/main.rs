@@ -51,6 +51,7 @@ mod issues_store;
 mod input;
 mod shortcuts;
 mod spin;
+mod link_menu;
 mod links;
 mod login_env;
 mod path_links;

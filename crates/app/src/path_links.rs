@@ -43,7 +43,7 @@ fn path_start(s: &str) -> bool {
 }
 
 /// Like `path_start` but without the "relative path with a separator" form.
-fn strict_start(s: &str) -> bool {
+pub(crate) fn strict_start(s: &str) -> bool {
     if s.contains("://") {
         return false;
     }

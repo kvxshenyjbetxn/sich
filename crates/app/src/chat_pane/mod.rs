@@ -7,6 +7,7 @@ mod clip;
 mod feed;
 mod images;
 mod logic;
+mod md_links;
 mod pending;
 mod render_rows;
 mod rows;
@@ -135,6 +136,8 @@ struct PickerItem {
 pub struct ChatPane {
     term: TermId,
     app: WeakEntity<AppView>,
+    links: std::cell::RefCell<md_links::Cache>,
+    link_menu: Option<crate::link_menu::LinkMenu>,
     view: Entity<TerminalView>,
     client: DaemonPool,
     agent: Option<AgentStatus>,
@@ -246,6 +249,8 @@ impl ChatPane {
             input,
             _input_sub: sub,
             list,
+            links: Default::default(),
+            link_menu: None,
             snapshot: None,
             defaults: ClaudeDefaults::default(),
             expanded: HashSet::new(),
@@ -512,17 +517,39 @@ impl ChatPane {
         }
     }
 
+    fn cwd(&self, cx: &App) -> Option<PathBuf> {
+        let root = self
+            .app
+            .upgrade()
+            .and_then(|app| app.read(cx).ctx_ui.view(self.term).and_then(|view| view.root.clone()));
+        root.or_else(|| self.snapshot.as_ref().and_then(|s| s.transcript.cwd.clone()))
+    }
+
+    fn open_link(&mut self, href: &str, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = md_links::decode_path_href(href) {
+            let Some(kind) = crate::path_links::kind_of(&path) else { return };
+            let app = self.app.clone();
+            let focus = window.focused(cx).unwrap_or_else(|| self.input.read(cx).focus_handle(cx));
+            self.link_menu = Some(crate::link_menu::LinkMenu::open(
+                path, kind, event.position(), focus,
+                move |path, window, cx| {
+                    let _ = app.update(cx, |app, cx| app.open_file_tab(path, false, window, cx));
+                },
+                |pane| pane.link_menu = None, window, cx,
+            ));
+            cx.notify();
+        } else if crate::links::is_allowed(href) {
+            cx.open_url(href);
+        }
+    }
+
     /// Looks for skills and custom commands on a background thread (at most every few seconds).
     fn ensure_slash_scan(&mut self, cx: &mut Context<Self>) {
         if self.slash_scan.is_some() || self.slash_scanned_at.is_some_and(|at| at.elapsed() < SLASH_RESCAN) {
             return;
         }
         self.slash_scanned_at = Some(Instant::now());
-        let root = self
-            .app
-            .upgrade()
-            .and_then(|app| app.read(cx).ctx_ui.view(self.term).and_then(|view| view.root.clone()));
-        let cwd = root.or_else(|| self.snapshot.as_ref().and_then(|s| s.transcript.cwd.clone()));
+        let cwd = self.cwd(cx);
         let (claude_dir, cache) = (crate::chat::claude_dir(), self.discovery.clone());
         self.slash_scan = Some(cx.spawn(async move |this, cx| {
             let found = cx
@@ -1020,12 +1047,14 @@ impl ChatPane {
                 .into_any_element();
         }
         let owner = cx.weak_entity();
+        let cwd = self.cwd(cx);
         let rows = list(self.list.clone(), move |ix, _, cx| {
             let Some(owner) = owner.upgrade() else { return div().into_any_element() };
             let pane = owner.read(cx);
             let Some(snap) = pane.snapshot.clone() else { return div().into_any_element() };
             let Some(item) = snap.transcript.items.get(ix) else { return div().into_any_element() };
             let env = RowEnv {
+                markdown: &|key, source| pane.links.borrow_mut().markdown(key, source, cwd.as_deref(), Instant::now()),
                 theme: cx.theme(),
                 palette: crate::theme::palette(settings::get(cx).theme),
                 lang: settings::language(cx),
@@ -1759,6 +1788,7 @@ impl Render for ChatPane {
                     .child(composer),
             )
             .children(viewer)
+            .children(self.link_menu.as_ref().map(|menu| menu.overlay(window)))
     }
 }
 

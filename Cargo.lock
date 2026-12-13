@@ -7297,6 +7297,7 @@ dependencies = [
  "image",
  "interprocess",
  "libc",
+ "markdown",
  "parking_lot",
  "qrcode",
  "raw-window-handle",
