@@ -4,7 +4,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::{
     App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
@@ -22,168 +22,347 @@ use crate::phone_settings;
 use crate::settings::{self, WorktreeLocation};
 use crate::theme::{self, ThemeKind};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Agents,
+    Chat,
+    Git,
+    Orchestration,
+    Notifications,
+    Phone,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 7] = [
+        Self::General,
+        Self::Agents,
+        Self::Chat,
+        Self::Git,
+        Self::Orchestration,
+        Self::Notifications,
+        Self::Phone,
+    ];
+}
+
+fn visible_tabs(notifications_supported: bool) -> Vec<SettingsTab> {
+    SettingsTab::ALL
+        .into_iter()
+        .filter(|&tab| notifications_supported || tab != SettingsTab::Notifications)
+        .collect()
+}
+
+fn effective_tab(selected: SettingsTab, notifications_supported: bool) -> SettingsTab {
+    if selected == SettingsTab::Notifications && !notifications_supported {
+        SettingsTab::General
+    } else {
+        selected
+    }
+}
+
+fn tab_label(tab: SettingsTab) -> Tr {
+    match tab {
+        SettingsTab::General => Tr::SettingsTabGeneral,
+        SettingsTab::Agents => Tr::SettingsTabAgents,
+        SettingsTab::Chat => Tr::SettingsTabChat,
+        SettingsTab::Git => Tr::SettingsTabGit,
+        SettingsTab::Orchestration => Tr::SettingsTabOrchestration,
+        SettingsTab::Notifications => Tr::Notifications,
+        SettingsTab::Phone => Tr::Phone,
+    }
+}
+
+struct SettingsTabState(SettingsTab);
+impl gpui_kit::Global for SettingsTabState {}
+
 pub fn open(app: Entity<AppView>, window: &mut Window, cx: &mut App) {
     if window.has_active_dialog(cx) {
         return;
     }
     phone_settings::on_settings_open(window, cx);
-    // The builder runs on every render, so the dialog follows language and theme changes.
+    // Read the selection on every render, including refreshes from tab clicks.
     window.open_dialog(cx, move |dialog, _window, cx| {
         let lang = settings::language(cx);
-        let app = app.clone();
-        let prefs = settings::get(cx);
-        dialog
-            .title(tr(lang, Tr::Settings))
-            .w(px(520.))
-            .child(
-                v_flex()
-                    .gap_5()
-                    .pb_2()
-                    .child(section(tr(lang, Tr::Language), language_picker(lang, cx), cx))
-                    .child(section(tr(lang, Tr::Theme), theme_cards(lang, cx), cx))
-                    .child(
-                        Switch::new("show-external-worktrees")
-                            .checked(settings::get(cx).show_external_worktrees)
-                            .label(tr(lang, Tr::ShowExternalWorktrees))
-                            .on_click(|checked, _, cx| settings::set_show_external_worktrees(*checked, cx)),
-                    )
-                    .child(section(tr(lang, Tr::WorktreeLocation), worktree_location_picker(lang, cx), cx))
-                    .child(section(tr(lang, Tr::AgentsSection), agents_section(lang, cx), cx))
-                    .child(section(tr(lang, Tr::Phone), phone_settings::section(lang, cx), cx))
-                    .children(crate::notify::supported_here().then(|| {
-                        section(tr(lang, Tr::Notifications), notification_controls(lang, app.clone(), &prefs), cx)
-                    }))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                Switch::new("github-prs")
-                                    .checked(prefs.github_prs)
-                                    .label(tr(lang, Tr::GithubPrs))
-                                    .on_click(|checked, _, cx| settings::set_github_prs(*checked, cx)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, Tr::GithubPrsDesc)),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                Switch::new("chat-default")
-                                    .checked(prefs.chat_default)
-                                    .label(tr(lang, Tr::ChatDefault))
-                                    .on_click(|checked, _, cx| settings::set_chat_default(*checked, cx)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, Tr::ChatDefaultDesc)),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                Switch::new("chat-expand-all")
-                                    .checked(prefs.chat_expand_all)
-                                    .label(tr(lang, Tr::ChatExpandAll))
-                                    .on_click(|checked, _, cx| settings::set_chat_expand_all(*checked, cx)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, Tr::ChatExpandAllDesc)),
-                            ),
-                    )
-                    .child(
-                        Switch::new("usage-limits")
-                            .checked(prefs.usage_limits)
-                            .label(tr(lang, Tr::UsageLimits))
-                            .on_click(|checked, _, cx| settings::set_usage_limits(*checked, cx)),
-                    )
-                    .child(
-                        Switch::new("claude-statusline-wrap")
-                            .checked(prefs.claude_statusline_wrap)
-                            .label(tr(lang, Tr::ClaudeStatuslineWrap))
-                            .on_click(|checked, _, cx| settings::set_claude_statusline_wrap(*checked, cx)),
-                    )
-                    .children(prefs.usage_limits.then(|| claude_statusline_row(lang, app.clone(), cx)))
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                Switch::new("claude-context-mod")
-                                    .checked(prefs.claude_context_mod)
-                                    .label(tr(lang, Tr::ClaudeContextMod))
-                                    .on_click(|checked, window, cx| {
-                                        settings::set_claude_context_mod(*checked, cx);
-                                        agent_hooks::apply(settings::get(cx).agent_hooks, Some(window), cx);
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(tr(lang, Tr::ClaudeContextModDesc)),
-                            ),
-                    )
-                    .child(
-                        Switch::new("resume-agents-on-restore")
-                            .checked(settings::get(cx).resume_agents_on_restore)
-                            .label(tr(lang, Tr::ResumeAgentsOnRestore))
-                            .on_click(|checked, _, cx| settings::set_resume_agents_on_restore(*checked, cx)),
-                    )
-                    .child(
-                        Checkbox::new("orch-auto-close-workers")
-                            .checked(settings::get(cx).orch_auto_close_workers)
-                            .label(tr(lang, Tr::OrchAutoCloseWorkers))
-                            .on_click(|checked, _, cx| settings::set_orch_auto_close_workers(*checked, cx)),
-                    )
-                    .child(
-                        Switch::new("orch-cleanup-worktrees")
-                            .checked(settings::get(cx).orch_cleanup_worktrees)
-                            .label(tr(lang, Tr::OrchCleanupWorktrees))
-                            .on_click(|checked, _, cx| settings::set_orch_cleanup_worktrees(*checked, cx)),
-                    )
-                    .child(
-                        Switch::new("orchestration-skill")
-                            .checked(settings::get(cx).orchestration_skill)
-                            .label(tr(lang, Tr::OrchestrationSkill))
-                            .on_click(|checked, _, cx| {
-                                settings::set_orchestration_skill(*checked, cx);
-                                orch_skill::apply(*checked);
-                            }),
-                    )
-                    .child(
-                        Switch::new("orch-unattended-workers")
-                            .checked(settings::get(cx).orch_unattended_workers)
-                            .label(tr(lang, Tr::OrchUnattendedWorkers))
-                            .on_click(|checked, _, cx| settings::set_orch_unattended_workers(*checked, cx)),
-                    )
-                    .child(
-                        Switch::new("check-updates")
-                            .checked(settings::get(cx).check_updates)
-                            .label(tr(lang, Tr::CheckUpdates))
-                            .on_click(|checked, _window, cx| settings::set_check_updates(*checked, cx)),
-                    )
-                    .child(update_check_row(lang, app, cx))
-                    .child(
-                        Switch::new("close-to-tray")
-                            .checked(settings::get(cx).close_to_tray)
-                            .label(tr(lang, Tr::CloseToTray))
-                            .on_click(|checked, _window, cx| settings::set_close_to_tray(*checked, cx)),
-                    ),
-            )
+        let supported = crate::notify::supported_here();
+        let selected = cx
+            .try_global::<SettingsTabState>()
+            .map(|state| state.0)
+            .unwrap_or_default();
+        let tab = effective_tab(selected, supported);
+        let content = match tab {
+            SettingsTab::General => general_tab(lang, app.clone(), cx).into_any_element(),
+            SettingsTab::Agents => agents_tab(lang, app.clone(), cx).into_any_element(),
+            SettingsTab::Chat => chat_tab(lang, cx).into_any_element(),
+            SettingsTab::Git => git_tab(lang, cx).into_any_element(),
+            SettingsTab::Orchestration => orchestration_tab(lang, cx).into_any_element(),
+            SettingsTab::Notifications => {
+                notifications_tab(lang, app.clone(), cx).into_any_element()
+            }
+            SettingsTab::Phone => phone_tab(lang, cx).into_any_element(),
+        };
+        dialog.title(tr(lang, Tr::Settings)).w(px(760.)).child(
+            h_flex()
+                .h(px(520.))
+                .w_full()
+                .child(tab_list(lang, tab, supported, cx))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("settings-content-{tab:?}")))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .min_h_0()
+                        .pl_4()
+                        .overflow_y_scroll()
+                        .child(
+                            v_flex()
+                                .gap_5()
+                                .pb_2()
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_semibold()
+                                        .text_color(cx.theme().foreground)
+                                        .child(tr(lang, tab_label(tab))),
+                                )
+                                .child(content),
+                        ),
+                ),
+        )
     });
 }
 
-fn notification_controls(lang: Language, app: Entity<AppView>, prefs: &settings::AppSettings) -> impl IntoElement {
+fn tab_list(lang: Language, selected: SettingsTab, supported: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .gap_0p5()
+        .w(px(170.))
+        .flex_shrink_0()
+        .h_full()
+        .border_r_1()
+        .border_color(theme.border)
+        .pr_2()
+        .children(visible_tabs(supported).into_iter().map(|tab| {
+            div()
+                .id(SharedString::from(format!("settings-tab-{tab:?}")))
+                .w_full()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .text_sm()
+                .cursor_pointer()
+                .text_color(theme.muted_foreground)
+                .when_selected(
+                    tab == selected,
+                    theme.list_active,
+                    theme.foreground,
+                    theme.list_hover,
+                )
+                .on_click(move |_, window, cx| {
+                    cx.set_global(SettingsTabState(tab));
+                    window.refresh();
+                })
+                .child(tr(lang, tab_label(tab)))
+        }))
+}
+
+fn general_tab(lang: Language, app: Entity<AppView>, cx: &App) -> impl IntoElement {
+    let prefs = settings::get(cx);
+    let updates = v_flex()
+        .gap_2()
+        .child(
+            Switch::new("check-updates")
+                .checked(prefs.check_updates)
+                .label(tr(lang, Tr::CheckUpdates))
+                .on_click(|checked, _window, cx| settings::set_check_updates(*checked, cx)),
+        )
+        .child(update_check_row(lang, app, cx));
+    let close_to_tray = Switch::new("close-to-tray")
+        .checked(prefs.close_to_tray)
+        .label(tr(lang, Tr::CloseToTray))
+        .on_click(|checked, _window, cx| settings::set_close_to_tray(*checked, cx));
+    v_flex()
+        .gap_5()
+        .child(section(
+            tr(lang, Tr::Language),
+            language_picker(lang, cx),
+            cx,
+        ))
+        .child(section(tr(lang, Tr::Theme), theme_cards(lang, cx), cx))
+        .child(section(tr(lang, Tr::SettingsUpdates), updates, cx))
+        .child(section(tr(lang, Tr::SettingsWindow), close_to_tray, cx))
+}
+
+fn agents_tab(lang: Language, app: Entity<AppView>, cx: &App) -> impl IntoElement {
+    let prefs = settings::get(cx);
+    let claude = v_flex()
+        .gap_2()
+        .child(
+            Switch::new("usage-limits")
+                .checked(prefs.usage_limits)
+                .label(tr(lang, Tr::UsageLimits))
+                .on_click(|checked, _, cx| settings::set_usage_limits(*checked, cx)),
+        )
+        .child(
+            Switch::new("claude-statusline-wrap")
+                .checked(prefs.claude_statusline_wrap)
+                .label(tr(lang, Tr::ClaudeStatuslineWrap))
+                .on_click(|checked, _, cx| settings::set_claude_statusline_wrap(*checked, cx)),
+        )
+        .children(
+            prefs
+                .usage_limits
+                .then(|| claude_statusline_row(lang, app, cx)),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    Switch::new("claude-context-mod")
+                        .checked(prefs.claude_context_mod)
+                        .label(tr(lang, Tr::ClaudeContextMod))
+                        .on_click(|checked, window, cx| {
+                            settings::set_claude_context_mod(*checked, cx);
+                            agent_hooks::apply(settings::get(cx).agent_hooks, Some(window), cx);
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, Tr::ClaudeContextModDesc)),
+                ),
+        );
+    v_flex()
+        .gap_5()
+        .child(section(
+            tr(lang, Tr::AgentsSection),
+            agents_section(lang, cx),
+            cx,
+        ))
+        .child(section("Claude Code", claude, cx))
+        .child(
+            Switch::new("resume-agents-on-restore")
+                .checked(prefs.resume_agents_on_restore)
+                .label(tr(lang, Tr::ResumeAgentsOnRestore))
+                .on_click(|checked, _, cx| settings::set_resume_agents_on_restore(*checked, cx)),
+        )
+}
+
+fn chat_tab(lang: Language, cx: &App) -> impl IntoElement {
+    let prefs = settings::get(cx);
+    v_flex()
+        .gap_5()
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    Switch::new("chat-default")
+                        .checked(prefs.chat_default)
+                        .label(tr(lang, Tr::ChatDefault))
+                        .on_click(|checked, _, cx| settings::set_chat_default(*checked, cx)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, Tr::ChatDefaultDesc)),
+                ),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    Switch::new("chat-expand-all")
+                        .checked(prefs.chat_expand_all)
+                        .label(tr(lang, Tr::ChatExpandAll))
+                        .on_click(|checked, _, cx| settings::set_chat_expand_all(*checked, cx)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, Tr::ChatExpandAllDesc)),
+                ),
+        )
+}
+
+fn git_tab(lang: Language, cx: &App) -> impl IntoElement {
+    let prefs = settings::get(cx);
+    v_flex()
+        .gap_5()
+        .child(section(
+            tr(lang, Tr::WorktreeLocation),
+            worktree_location_picker(lang, cx),
+            cx,
+        ))
+        .child(
+            Switch::new("show-external-worktrees")
+                .checked(prefs.show_external_worktrees)
+                .label(tr(lang, Tr::ShowExternalWorktrees))
+                .on_click(|checked, _, cx| settings::set_show_external_worktrees(*checked, cx)),
+        )
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    Switch::new("github-prs")
+                        .checked(prefs.github_prs)
+                        .label(tr(lang, Tr::GithubPrs))
+                        .on_click(|checked, _, cx| settings::set_github_prs(*checked, cx)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(tr(lang, Tr::GithubPrsDesc)),
+                ),
+        )
+}
+
+fn orchestration_tab(lang: Language, cx: &App) -> impl IntoElement {
+    let prefs = settings::get(cx);
+    v_flex()
+        .gap_5()
+        .child(
+            Switch::new("orchestration-skill")
+                .checked(prefs.orchestration_skill)
+                .label(tr(lang, Tr::OrchestrationSkill))
+                .on_click(|checked, _, cx| {
+                    settings::set_orchestration_skill(*checked, cx);
+                    orch_skill::apply(*checked);
+                }),
+        )
+        .child(
+            Switch::new("orch-unattended-workers")
+                .checked(prefs.orch_unattended_workers)
+                .label(tr(lang, Tr::OrchUnattendedWorkers))
+                .on_click(|checked, _, cx| settings::set_orch_unattended_workers(*checked, cx)),
+        )
+        .child(
+            Switch::new("orch-auto-close-workers")
+                .checked(prefs.orch_auto_close_workers)
+                .label(tr(lang, Tr::OrchAutoCloseWorkers))
+                .on_click(|checked, _, cx| settings::set_orch_auto_close_workers(*checked, cx)),
+        )
+        .child(
+            Switch::new("orch-cleanup-worktrees")
+                .checked(prefs.orch_cleanup_worktrees)
+                .label(tr(lang, Tr::OrchCleanupWorktrees))
+                .on_click(|checked, _, cx| settings::set_orch_cleanup_worktrees(*checked, cx)),
+        )
+}
+
+fn notifications_tab(lang: Language, app: Entity<AppView>, cx: &App) -> impl IntoElement {
+    notification_controls(lang, app, settings::get(cx))
+}
+
+fn phone_tab(lang: Language, cx: &App) -> impl IntoElement {
+    phone_settings::section(lang, cx)
+}
+
+fn notification_controls(lang: Language, app: Entity<AppView>, prefs: settings::AppSettings) -> impl IntoElement {
     let enabled = prefs.notifications_enabled;
     v_flex()
         .gap_2()
@@ -508,4 +687,54 @@ fn theme_card(kind: ThemeKind, selected: bool, lang: Language, cx: &App) -> impl
         .on_click(move |_, _, cx| settings::set_theme(kind, cx))
         .child(preview)
         .child(div().text_sm().text_color(theme.foreground).child(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use SettingsTab::*;
+
+    #[test]
+    fn visible_tabs_follow_platform_support_in_order() {
+        assert_eq!(
+            visible_tabs(true),
+            [
+                General,
+                Agents,
+                Chat,
+                Git,
+                Orchestration,
+                Notifications,
+                Phone
+            ]
+        );
+        assert_eq!(
+            visible_tabs(false),
+            [General, Agents, Chat, Git, Orchestration, Phone]
+        );
+    }
+
+    #[test]
+    fn effective_tab_falls_back_only_for_hidden_notifications() {
+        assert_eq!(SettingsTab::default(), General);
+        for tab in SettingsTab::ALL {
+            assert_eq!(effective_tab(tab, true), tab);
+            assert_eq!(
+                effective_tab(tab, false),
+                if tab == Notifications { General } else { tab }
+            );
+        }
+    }
+
+    #[test]
+    fn tab_labels_are_nonempty_and_distinct_in_each_language() {
+        for lang in Language::ALL {
+            let mut labels = std::collections::HashSet::new();
+            for tab in SettingsTab::ALL {
+                let label = tr(lang, tab_label(tab)).trim();
+                assert!(!label.is_empty(), "{lang:?} {tab:?}");
+                assert!(labels.insert(label), "{lang:?} duplicate {label}");
+            }
+        }
+    }
 }
