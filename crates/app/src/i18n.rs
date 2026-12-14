@@ -44,6 +44,7 @@ impl Language {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tr {
     NewTerminal,
+    AgentTabOpenFailed,
     Reconnecting,
     Settings,
     SettingsTabGeneral,
@@ -835,6 +836,7 @@ impl Tr {
     #[cfg(test)]
     pub const ALL: &'static [Tr] = &[
         Tr::NewTerminal,
+        Tr::AgentTabOpenFailed,
         Tr::Reconnecting,
         Tr::Settings,
         Tr::SettingsTabGeneral,
@@ -2475,6 +2477,11 @@ pub fn tr(lang: Language, key: Tr) -> &'static str {
             Uk => "Застосовується до нових worktree. Приклад: <тека Sich>\\sich\\worktrees\\game\\feature-ui",
             Ru => "Применяется к новым worktree. Пример: <папка Sich>\\sich\\worktrees\\game\\feature-ui",
             En => "Applies to new worktrees. Example: <Sich folder>\\sich\\worktrees\\game\\feature-ui",
+        },
+        Tr::AgentTabOpenFailed => match lang {
+            Uk => "Не вдалося відкрити термінал для агента",
+            Ru => "Не удалось открыть терминал для агента",
+            En => "Could not open a terminal for the agent",
         },
         Tr::NewTerminal => match lang {
             Uk => "Новий термінал",

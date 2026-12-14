@@ -100,6 +100,7 @@ struct RestoreTarget {
 enum TerminalOpenKind {
     Split { target: TermId, edge: Edge },
     QuickTab,
+    AgentTab,
     Handoff,
     /// "Resume" in the Agents tab: a terminal that runs `claude --resume` / `codex resume`.
     Resume,
@@ -1771,15 +1772,18 @@ impl AppView {
         }
     }
 
-    pub(crate) fn new_terminal_in(&mut self, key: WorkspaceKey, cx: &mut Context<Self>) {
+    fn selected_terminal_size(&self) -> (u16, u16) {
         let snap = self.client.snapshot();
         let infos: Vec<TerminalInfo> = snap.terminals.iter().map(|t| t.info.clone()).collect();
-        let size = self
-            .ws
+        self.ws
             .active_in(&self.ws.selected, &terminals_in(&self.ws.selected, &infos))
             .and_then(|a| snap.terminals.iter().find(|t| t.info.id == a))
             .map(|t| t.session.size())
-            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+            .unwrap_or((DEFAULT_COLS, DEFAULT_ROWS))
+    }
+
+    pub(crate) fn new_terminal_in(&mut self, key: WorkspaceKey, cx: &mut Context<Self>) {
+        let size = self.selected_terminal_size();
         self.pending_creates.push_back(key.clone());
         while self.pending_creates.len() > MAX_PENDING_CREATES {
             self.pending_creates.pop_front();
@@ -1790,6 +1794,25 @@ impl AppView {
 
     pub(crate) fn new_terminal_here(&mut self, cx: &mut Context<Self>) {
         self.new_terminal_in(self.ws.selected.clone(), cx);
+    }
+
+    pub(crate) fn new_agent_terminal_here(
+        &mut self,
+        kind: sich_proto::AgentKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.ws.selected.clone();
+        let worktree = key.path().map(PathBuf::from);
+        let size = self.selected_terminal_size();
+        self.next_restore_token += 1;
+        let token = self.next_restore_token;
+        let command = crate::new_tab_menu::NewTabChoice::Agent(kind).command();
+        if command.is_some_and(|cmd| self.client.open_command_tab(worktree, None, size, token, cmd)) {
+            self.track_terminal_open(token, key, TerminalOpenKind::AgentTab, cx);
+        } else {
+            notifications::show_error(tr(settings::language(cx), Tr::AgentTabOpenFailed).to_owned(), window, cx);
+        }
     }
 
     pub(crate) fn create_worktree(
@@ -2238,6 +2261,7 @@ impl AppView {
 
     fn finish_pending_terminal_opens(&mut self, snap: &Snapshot, window: &mut Window, cx: &mut Context<Self>) {
         let failures = self.client.take_failed_terminal_opens();
+        let mut failed_agent = false;
         let (mut failed_split, mut failed_quick, mut failed_handoff, mut failed_resume, mut failed_issue) =
             (false, false, false, false, false);
         self.pending_terminal_opens.retain(|request| {
@@ -2245,6 +2269,7 @@ impl AppView {
                 match request.kind {
                     TerminalOpenKind::Split { .. } => failed_split = true,
                     TerminalOpenKind::QuickTab => failed_quick = true,
+                    TerminalOpenKind::AgentTab => failed_agent = true,
                     TerminalOpenKind::Resume => failed_resume = true,
                     TerminalOpenKind::IssueAgent => failed_issue = true,
                     TerminalOpenKind::Handoff => {
@@ -2258,12 +2283,20 @@ impl AppView {
                 TerminalOpenKind::Split { target, .. } => self.terminal_layouts
                     .get(&request.workspace).is_some_and(|layout| layout.contains(target)),
                 TerminalOpenKind::QuickTab
+                | TerminalOpenKind::AgentTab
                 | TerminalOpenKind::Handoff
                 | TerminalOpenKind::Resume
                 | TerminalOpenKind::IssueAgent => true,
             }
         });
-        for (failed, key) in [(failed_split, Tr::TerminalSplitFailed), (failed_quick, Tr::QuickCommandOpenFailed), (failed_handoff, Tr::HandoffOpenFailed), (failed_resume, Tr::AgentsResumeFailed), (failed_issue, Tr::IssuesClaudeOpenFailed)] {
+        for (failed, key) in [
+            (failed_split, Tr::TerminalSplitFailed),
+            (failed_quick, Tr::QuickCommandOpenFailed),
+            (failed_agent, Tr::AgentTabOpenFailed),
+            (failed_handoff, Tr::HandoffOpenFailed),
+            (failed_resume, Tr::AgentsResumeFailed),
+            (failed_issue, Tr::IssuesClaudeOpenFailed),
+        ] {
             if failed {
                 let message = tr(settings::language(cx), key);
                 cx.defer_in(window, move |_, window, cx| {
@@ -2292,7 +2325,7 @@ impl AppView {
                     command.observe(entry.info.exited.is_some(), sich_orch::paths::now_ms());
                     self.quick_terminals.insert(entry.info.id, command);
                 }
-                TerminalOpenKind::Handoff | TerminalOpenKind::Resume | TerminalOpenKind::IssueAgent => {
+                TerminalOpenKind::AgentTab | TerminalOpenKind::Handoff | TerminalOpenKind::Resume | TerminalOpenKind::IssueAgent => {
                     self.activate_terminal_in(key.clone(), entry.info.id, window, cx);
                 }
             }

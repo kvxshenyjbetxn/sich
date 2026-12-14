@@ -18,6 +18,7 @@ use crate::app_view::{AppView, TabKey, TabView};
 use crate::daemon_client::{Snapshot, TermEntry};
 use crate::diff_view::{source_label, split_file_label};
 use crate::i18n::{self, Language, Tr, tr};
+use crate::new_tab_menu::{NewTabChoice, new_tab_choices};
 use crate::pane_chrome::terminal_menu;
 use crate::quick_commands::CommandPreview;
 use crate::split_drag::{DragGhost, TerminalDrag};
@@ -245,6 +246,7 @@ impl AppView {
             })
         });
         let detaching = self.dragging_split_pane();
+        let new_tab_app = cx.entity().downgrade();
         let quick_app = cx.entity();
         let caption: SharedString = if detaching {
             tr(lang, Tr::DropPaneHere).into()
@@ -280,9 +282,34 @@ impl AppView {
                         .xsmall()
                         .icon(Icon::new(gpui_kit::assets::IconName::Plus))
                         .tooltip(tr(lang, Tr::NewTerminal))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _window, cx| {
-                            this.new_terminal_here(cx)
-                        })),
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for &choice in new_tab_choices() {
+                                let app = new_tab_app.clone();
+                                let item = match choice {
+                                    NewTabChoice::Shell => PopupMenuItem::new(tr(lang, Tr::ActivityTerminal))
+                                        .icon(Icon::new(Ic::Terminal)),
+                                    NewTabChoice::Agent(kind) => {
+                                        let (path, tint) = crate::agent_badge::agent_icon(kind);
+                                        let icon = Icon::empty().path(path);
+                                        let icon = match tint {
+                                            Some(c) => icon.text_color(gpui_kit::rgb(c)),
+                                            None => icon,
+                                        };
+                                        PopupMenuItem::new(crate::handoff::kind_name(kind)).icon(icon)
+                                    }
+                                };
+                                menu = menu.item(item.on_click(move |_, window, cx| {
+                                    let _ = app.update(cx, |this, cx| match choice {
+                                        NewTabChoice::Shell => this.new_terminal_here(cx),
+                                        NewTabChoice::Agent(kind) => this.new_agent_terminal_here(kind, window, cx),
+                                    });
+                                }));
+                                if choice == NewTabChoice::Shell {
+                                    menu = menu.separator();
+                                }
+                            }
+                            menu
+                        }),
                 ),
             )
             .child(

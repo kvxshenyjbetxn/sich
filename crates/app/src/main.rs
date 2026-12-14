@@ -55,6 +55,7 @@ mod link_menu;
 mod links;
 mod login_env;
 mod path_links;
+mod new_tab_menu;
 mod notes_store;
 mod notifications;
 mod notify;
