@@ -36,7 +36,7 @@ pub(crate) fn default_target(source: AgentKind) -> AgentKind {
 pub(crate) fn launch_command(kind: AgentKind) -> Option<&'static str> {
     match kind {
         AgentKind::Claude => Some("claude"),
-        AgentKind::Codex => Some("codex"),
+        AgentKind::Codex => Some("codex --no-daemon"),
         AgentKind::Gemini => Some("gemini"),
         AgentKind::Omp => Some("omp"),
         AgentKind::Other => None,
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn launch_commands_are_the_official_clis() {
         assert_eq!(launch_command(AgentKind::Claude), Some("claude"));
-        assert_eq!(launch_command(AgentKind::Codex), Some("codex"));
+        assert_eq!(launch_command(AgentKind::Codex), Some("codex --no-daemon"));
         assert_eq!(launch_command(AgentKind::Gemini), Some("gemini"));
         assert_eq!(launch_command(AgentKind::Omp), Some("omp"));
         assert_eq!(launch_command(AgentKind::Other), None);

@@ -763,7 +763,7 @@ mod tests {
         assert_eq!(known.resolved.workspace, WorkspaceKey::Worktree(PathBuf::from("/w/wt/feat")));
         assert_eq!(known.resolved.cwd, Some(PathBuf::from("/w/wt/feat")));
         let codex = resume_plan(&meta(AgentKind::Codex, ID, Some("/w/app"), true), &projects, Some(home), true).unwrap();
-        assert_eq!(codex.command, format!("codex resume {ID}"));
+        assert_eq!(codex.command, format!("codex resume --no-daemon {ID}"));
     }
 
     #[test]
@@ -811,7 +811,7 @@ mod tests {
         let m = meta(AgentKind::Codex, ID, Some("/w"), true);
         assert_eq!(copy_text(MenuAction::CopyId, &m), Some(ID.to_owned()));
         assert_eq!(copy_text(MenuAction::CopyPath, &m), Some(m.path.display().to_string()));
-        assert_eq!(copy_text(MenuAction::CopyResume, &m), Some(format!("codex resume {ID}")));
+        assert_eq!(copy_text(MenuAction::CopyResume, &m), Some(format!("codex resume --no-daemon {ID}")));
         assert_eq!(copy_text(MenuAction::OpenTranscript, &m), None);
         assert_eq!(copy_text(MenuAction::Reveal, &m), None);
         assert_eq!(copy_text(MenuAction::CopyResume, &meta(AgentKind::Claude, "../x", None, false)), None);

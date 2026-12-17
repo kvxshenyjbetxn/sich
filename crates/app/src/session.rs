@@ -167,7 +167,7 @@ pub fn resume_command(kind: AgentKind, session_id: &str) -> Option<String> {
     }
     let cmd = match kind {
         AgentKind::Claude => "claude --resume",
-        AgentKind::Codex => "codex resume",
+        AgentKind::Codex => "codex resume --no-daemon",
         _ => return None,
     };
     Some(format!("{cmd} {session_id}"))
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn resume_commands_accept_only_safe_provider_ids() {
         assert_eq!(resume_command(AgentKind::Claude, "Ab12-456").as_deref(), Some("claude --resume Ab12-456"));
-        assert_eq!(resume_command(AgentKind::Codex, "Ab12-456").as_deref(), Some("codex resume Ab12-456"));
+        assert_eq!(resume_command(AgentKind::Codex, "Ab12-456").as_deref(), Some("codex resume --no-daemon Ab12-456"));
         for kind in [AgentKind::Other, AgentKind::Gemini] {
             assert_eq!(resume_command(kind, "Ab12-456"), None);
         }
