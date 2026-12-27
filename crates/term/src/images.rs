@@ -385,9 +385,14 @@ impl ImageStore {
     }
 
     /// Image data and geometry for drawing; `None` when either is gone.
+    /// Placement 0 (a cell without an underline color) matches any placement of the image, the
+    /// newest one first.
     pub fn lookup(&self, image: u32, placement: u32) -> Option<(Arc<ImageData>, Placement)> {
         let e = self.images.get(&image)?;
-        let (p, _) = self.placements.get(&(image, placement))?;
+        let (p, _) = self.placements.get(&(image, placement)).or_else(|| {
+            let any = self.placements.iter().filter(|((i, _), _)| placement == 0 && *i == image);
+            any.max_by_key(|(_, (_, t))| *t).map(|(_, v)| v)
+        })?;
         Some((e.data.clone(), *p))
     }
 }
@@ -503,6 +508,17 @@ mod tests {
         assert_eq!((p.cols, p.rows), (MAX_CELLS, MAX_CELLS));
         let p = compute_placement((0, 0), req(None, None), (0, 0), 0);
         assert!(p.cols >= 1 && p.rows >= 1);
+    }
+
+    #[test]
+    fn lookup_without_a_placement_id_finds_any_placement_of_the_image() {
+        let mut s = ImageStore::default();
+        s.insert(1, 0, img(2, 2)).unwrap();
+        s.insert(2, 0, img(2, 2)).unwrap();
+        s.add_placement(1, 1, compute_placement((2, 2), req(Some(3), Some(1)), (10, 20), 80));
+        assert_eq!(s.lookup(1, 0).unwrap().1.cols, 3);
+        assert!(s.lookup(1, 7).is_none());
+        assert!(s.lookup(2, 0).is_none());
     }
 
     #[test]
